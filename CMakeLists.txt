@@ -601,6 +601,11 @@ if(SEPPIA_ENABLE_CUDA)
   )
   target_link_libraries(seppia_kernels_rope PUBLIC seppia_kernels_common seppia_core_cuda)
 
+  # GDN workspace sizing and launch selection must agree in host and device passes.
+  if(CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)75(-(real|virtual))?(;|$)")
+    set_property(SOURCE src/kernels/gdn/prefill.cu APPEND PROPERTY
+                 COMPILE_DEFINITIONS SEPPIA_GDN_RECURRENT_PREFILL=1)
+  endif()
   seppia_static_library(seppia_kernels_gdn
     src/kernels/gdn/conv1d.cu
     src/kernels/gdn/norm_gated.cu

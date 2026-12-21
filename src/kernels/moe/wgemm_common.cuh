@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
 #include "kernels/common/arch.cuh"
+#include "kernels/common/mma.cuh"
 #include "kernels/common/nvfp4_quant.cuh"
 #include "kernels/moe/common.cuh"
 #include "kernels/moe/decode_formats.cuh"
@@ -45,9 +46,13 @@ __device__ __forceinline__ void cp_async16_256b(uint32_t smem_dst, const void* g
 
 __device__ __forceinline__ void cp_async8_z(uint32_t smem_dst, const void* gmem_src,
                                             int src_bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    ::seppia::kernels::sm75_copy<8>(smem_dst, gmem_src, src_bytes);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;"
                  :: "r"(smem_dst), "l"(gmem_src), "r"(src_bytes)
                  : "memory");
+#endif
 }
 
 #if SEPPIA_HAS_SM120_FAMILY
@@ -387,10 +392,15 @@ __device__ __forceinline__ void store_wgemm_smem_epilogue(
 __device__ __forceinline__ void mma_m16n8k32_s8_bias(int32_t (&d)[4], const uint32_t (&a)[4],
                                                      uint32_t b0, uint32_t b1) {
     constexpr int32_t k_bias = 0x4B400000;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    d[0] = d[1] = d[2] = d[3] = k_bias;
+    ::seppia::kernels::mma_m16n8k32_s8(d, a, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};"
                  : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(k_bias));
+#endif
 }
 
 __device__ __forceinline__ void unbias_s32x4(const int32_t (&t)[4], float (&f)[4]) {
