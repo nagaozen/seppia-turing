@@ -4,6 +4,18 @@
 
 namespace seppia::kernels::moe::detail {
 
+__device__ __forceinline__ __nv_bfloat162 kquant_bf16_fma2(
+    __nv_bfloat162 a, __nv_bfloat162 b, __nv_bfloat162 c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    return __hfma2(a, b, c);
+#else
+    const float2 x = __bfloat1622float2(a);
+    const float2 y = __bfloat1622float2(b);
+    const float2 z = __bfloat1622float2(c);
+    return __floats2bfloat162_rn(__fmaf_rn(x.x, y.x, z.x), __fmaf_rn(x.y, y.y, z.y));
+#endif
+}
+
 __device__ __forceinline__ void decode_kquant_dm_scales(uint4 hdr, int g, float& d0, float& d1,
                                                         float& mn0, float& mn1) {
     const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&hdr.x));
@@ -658,11 +670,11 @@ __device__ __forceinline__ float dot_q4k_8l_bf16(const Sb256Dec8L<ExpertFormat::
         const __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&bx0);
         const __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&bx1);
         sx0 = __hadd2(sx0, __hadd2(a0, a1));
-        s0 = __hfma2(wl0, a0, s0);
-        s0 = __hfma2(wl1, a1, s0);
+        s0 = kquant_bf16_fma2(wl0, a0, s0);
+        s0 = kquant_bf16_fma2(wl1, a1, s0);
         sx1 = __hadd2(sx1, __hadd2(b0, b1));
-        s1 = __hfma2(wh0, b0, s1);
-        s1 = __hfma2(wh1, b1, s1);
+        s1 = kquant_bf16_fma2(wh0, b0, s1);
+        s1 = kquant_bf16_fma2(wh1, b1, s1);
     };
     {
         const uint4 x0a = load_ro_u4(act_row + col0);
@@ -714,11 +726,11 @@ __device__ __forceinline__ float dot_kquant_8l_bf16(const Sb256Dec8L<k_fmt>& dec
             const __nv_bfloat162 b0 = *reinterpret_cast<const __nv_bfloat162*>(&bx0);
             const __nv_bfloat162 b1 = *reinterpret_cast<const __nv_bfloat162*>(&bx1);
             sx0 = __hadd2(sx0, __hadd2(a0, a1));
-            s0 = __hfma2(wl0, a0, s0);
-            s0 = __hfma2(wl1, a1, s0);
+            s0 = kquant_bf16_fma2(wl0, a0, s0);
+            s0 = kquant_bf16_fma2(wl1, a1, s0);
             sx1 = __hadd2(sx1, __hadd2(b0, b1));
-            s1 = __hfma2(wh0, b0, s1);
-            s1 = __hfma2(wh1, b1, s1);
+            s1 = kquant_bf16_fma2(wh0, b0, s1);
+            s1 = kquant_bf16_fma2(wh1, b1, s1);
         };
         {
             const uint4 x0a = load_ro_u4(act_row + col0);
@@ -756,7 +768,8 @@ __device__ __forceinline__ float dot_kquant_8l_bf16(const Sb256Dec8L<k_fmt>& dec
             const __nv_bfloat162 w1 = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&w1_u), k160);
             const __nv_bfloat162 x0 = *reinterpret_cast<const __nv_bfloat162*>(&x.x);
             const __nv_bfloat162 x1 = *reinterpret_cast<const __nv_bfloat162*>(&x.y);
-            const float2 f = __bfloat1622float2(__hfma2(w1, x1, __hmul2(w0, x0)));
+            const float2 f =
+                __bfloat1622float2(kquant_bf16_fma2(w1, x1, __hmul2(w0, x0)));
             const uint32_t scp = (sub < 4) ? dec.sc0 : dec.sc1;
             const float sc =
                 static_cast<float>(static_cast<int8_t>((scp >> (8 * (sub & 3))) & 0xFFu));

@@ -434,7 +434,11 @@ inline constexpr int k_up_cpasync_warps =
 
 template <int kH, int kI, int kExperts, ExpertFormat k_fmt, bool k_split, bool k_softcap,
           l2::Evict E>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+__global__ void __launch_bounds__(k_up_cpasync_warps<k_fmt> * 32, 32 / k_up_cpasync_warps<k_fmt>)
+#else
 __global__ void __launch_bounds__(k_up_cpasync_warps<k_fmt> * 32, 2)
+#endif
 moe_up_q8_multi_cpasync_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
                                const uint8_t* __restrict__ w, int m, uint16_t* __restrict__ out) {
     static_assert(kH == 2048);
