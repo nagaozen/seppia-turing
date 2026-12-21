@@ -86,7 +86,7 @@ gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __re
     float o[k_gqa_d / 8][4];
 #pragma unroll
     for (int dt = 0; dt < k_gqa_d / 8; ++dt) o[dt][0] = o[dt][1] = o[dt][2] = o[dt][3] = 0.0f;
-    float m[2] = {-INFINITY, -INFINITY};
+    float m[2] = {k_reduce_neg_inf, k_reduce_neg_inf};
     float l[2] = {0.0f, 0.0f};
 
 #pragma unroll 1
@@ -148,7 +148,7 @@ gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __re
                     const int r = e >> 1;
                     const int k_tok = j0 + nt * 8 + t4 * 2 + (e & 1);
                     const bool ok = (k_tok <= qpos[r]) && (k_tok < kvl);
-                    const float x = ok ? (sc[nt][e] * scale_log2e) : -INFINITY;
+                    const float x = ok ? (sc[nt][e] * scale_log2e) : k_reduce_neg_inf;
                     sc[nt][e] = x;
                     rmax[r] = fmaxf(rmax[r], x);
                 }
@@ -161,8 +161,8 @@ gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __re
         for (int r = 0; r < 2; ++r) {
             rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xFFFFFFFFu, rmax[r], 1));
             rmax[r] = fmaxf(rmax[r], __shfl_xor_sync(0xFFFFFFFFu, rmax[r], 2));
-            mref[r] = (rmax[r] == -INFINITY) ? 0.0f : rmax[r];
-            alpha[r] = (m[r] == -INFINITY) ? 0.0f : ex2_approx_ftz(m[r] - mref[r]);
+            mref[r] = (rmax[r] == k_reduce_neg_inf) ? 0.0f : rmax[r];
+            alpha[r] = (m[r] == k_reduce_neg_inf) ? 0.0f : ex2_approx_ftz(m[r] - mref[r]);
             m[r] = rmax[r];
             l[r] *= alpha[r];
         }

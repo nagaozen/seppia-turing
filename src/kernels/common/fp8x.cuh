@@ -26,11 +26,23 @@ __device__ __forceinline__ uint32_t e4m3x2_to_f16x2(uint32_t u) {
 #endif
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+__device__ __forceinline__ uint32_t sm75_e4m3_to_bf16(uint32_t byte) {
+    const uint32_t sign = (byte & 0x80u) << 8;
+    const uint32_t magnitude = byte & 0x7fu;
+    const uint32_t normal = (magnitude << 4) + (120u << 7);
+    const uint32_t tiny = __float_as_uint(static_cast<float>(magnitude) * (1.0f / 512.0f)) >> 16;
+    return sign | (magnitude == 127u ? 0x7fc0u : (magnitude < 8u ? tiny : normal));
+}
+#endif
+
 __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t u) {
 #if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
     uint32_t r;
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(static_cast<unsigned short>(u)));
     return r;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    return sm75_e4m3_to_bf16(u) | (sm75_e4m3_to_bf16(u >> 8) << 16);
 #else
     // Bit-places E4M3 fields into BF16 (2^-120 scaled, subnormals preserved); FMA by 2^120 (+ -0.0) is exact.
     const uint32_t w = __byte_perm(u, 0u, 0x4140u);

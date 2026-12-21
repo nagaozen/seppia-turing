@@ -10,12 +10,17 @@ nvcc %FLAGS% -DSEPPIA_PROBE_DISPATCH=1 tools\sm75_q8.cu src\kernels\dense\q8_tc_
 if errorlevel 1 goto failed
 "%OUT%\q8_dispatch.exe"
 if errorlevel 1 goto failed
+echo Checking SM75 E4M3 conversion
+nvcc %FLAGS% tools\sm75_fp8.cu -o "%OUT%\fp8.exe"
+if errorlevel 1 goto failed
+"%OUT%\fp8.exe"
+if errorlevel 1 goto failed
 for %%K in (gqa_decode gqa_prefill) do (
     echo Compiling %%K for SM75
     nvcc %FLAGS% -c src\kernels\attn\%%K.cu -o "%OUT%\%%K.obj"
     if errorlevel 1 goto failed
 )
-echo PASS: Q8 wrappers executed and GQA sources compiled
+echo PASS: Q8 wrappers and FP8 conversion executed and GQA sources compiled
 popd
 exit /b 0
 :failed

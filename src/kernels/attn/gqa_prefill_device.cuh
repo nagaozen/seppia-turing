@@ -438,10 +438,10 @@ __device__ __forceinline__ bool stage_sparse_kv_warp_cached(
 __device__ __forceinline__ void gqa_sparse_softmax_tile(
     float (&s)[4], bool v0, bool v1, float scale_log2e, float& m0, float& m1, float& l0, float& l1,
     float (&o)[k_gqa_d / 16][4], uint32_t& pb0, uint32_t& pb1) {
-    s[0] = v0 ? (s[0] * scale_log2e) : -INFINITY;
-    s[1] = v0 ? (s[1] * scale_log2e) : -INFINITY;
-    s[2] = v1 ? (s[2] * scale_log2e) : -INFINITY;
-    s[3] = v1 ? (s[3] * scale_log2e) : -INFINITY;
+    s[0] = v0 ? (s[0] * scale_log2e) : k_reduce_neg_inf;
+    s[1] = v0 ? (s[1] * scale_log2e) : k_reduce_neg_inf;
+    s[2] = v1 ? (s[2] * scale_log2e) : k_reduce_neg_inf;
+    s[3] = v1 ? (s[3] * scale_log2e) : k_reduce_neg_inf;
 
     float rm0 = fmaxf(m0, fmaxf(s[0], s[2]));
     rm0 = fmaxf(rm0, __shfl_xor_sync(0xFFFFFFFFu, rm0, 4));
@@ -452,10 +452,10 @@ __device__ __forceinline__ void gqa_sparse_softmax_tile(
     rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 8));
     rm1 = fmaxf(rm1, __shfl_xor_sync(0xFFFFFFFFu, rm1, 16));
 
-    const float mref0 = (rm0 == -INFINITY) ? 0.0f : rm0;
-    const float mref1 = (rm1 == -INFINITY) ? 0.0f : rm1;
-    const float a0 = (m0 == -INFINITY) ? 0.0f : ex2_approx_ftz(m0 - mref0);
-    const float a1 = (m1 == -INFINITY) ? 0.0f : ex2_approx_ftz(m1 - mref1);
+    const float mref0 = (rm0 == k_reduce_neg_inf) ? 0.0f : rm0;
+    const float mref1 = (rm1 == k_reduce_neg_inf) ? 0.0f : rm1;
+    const float a0 = (m0 == k_reduce_neg_inf) ? 0.0f : ex2_approx_ftz(m0 - mref0);
+    const float a1 = (m1 == k_reduce_neg_inf) ? 0.0f : ex2_approx_ftz(m1 - mref1);
     m0 = rm0;
     m1 = rm1;
     l0 *= a0;
