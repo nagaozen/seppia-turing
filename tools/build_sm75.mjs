@@ -14,14 +14,14 @@ function report(line) {
     writeFileSync(summary, line + '\n', { flag: 'a' });
 }
 
-function run(stage, command, args) {
+function run(stage, command, args, cwd = root) {
     const log = join(dir, stage + '.log');
     report('Running ' + command + ' ' + args.join(' '));
     console.log('Log: ' + log);
     const fd = openSync(log, 'w');
     let result;
     try {
-        result = spawnSync(command, args, { cwd: root, stdio: ['ignore', fd, fd] });
+        result = spawnSync(command, args, { cwd, stdio: ['ignore', fd, fd] });
     } finally {
         closeSync(fd);
     }
@@ -52,6 +52,49 @@ function run(stage, command, args) {
     }
     report('PASS ' + stage);
     if (stage === 'doctor') report(lines.join('\n'));
+}
+
+function ensureMsvc() {
+    // A cached CMake configure can succeed even when NVCC cannot find cl.exe.
+    const env = process.env;
+    if (env.INCLUDE && env.LIB && env.VSCMD_ARG_TGT_ARCH?.toLowerCase() !== 'x86' &&
+        spawnSync('cl.exe', ['/?'], { stdio: 'ignore' }).status === 0) return;
+
+    if (env.SEPPIA_VS_BOOTSTRAP) {
+        report('VS setup did not provide cl.exe, INCLUDE and LIB. Check the VS 2022 C++ workload and Windows SDK.');
+        process.exit(1);
+    }
+    const locator = join(env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',
+                         'Microsoft Visual Studio', 'Installer', 'vswhere.exe');
+    const vs = spawnSync(locator, ['-latest', '-products', '*', '-version', '[17.0,18.0)',
+        '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
+        '-property', 'installationPath', '-utf8'], { encoding: 'utf8' });
+    const install = vs.stdout?.trim();
+    const setup = install && join(install, 'Common7', 'Tools', 'VsDevCmd.bat');
+    if (vs.status !== 0 || !setup || !existsSync(setup)) {
+        report('Cannot locate VS 2022 x64 C++ tools. Retry in an x64 VS Developer PowerShell or check the C++ workload.');
+        process.exit(1);
+    }
+
+    // Run Node inside the initialized shell. Keep the parent environment unchanged.
+    report('Loading VS 2022 x64 tools from ' + install);
+    const command = 'call "%SEPPIA_VS_BOOTSTRAP%" -no_logo -arch=x64 -host_arch=x64' +
+                    ' && "%SEPPIA_NODE%" "%SEPPIA_BUILD_SCRIPT%"';
+    const child = spawnSync(env.ComSpec || 'cmd.exe', ['/d', '/v:off', '/s', '/c', command], {
+        cwd: root, stdio: 'inherit', windowsVerbatimArguments: true,
+        env: { ...env, SEPPIA_VS_BOOTSTRAP: setup, SEPPIA_NODE: process.execPath,
+               SEPPIA_BUILD_SCRIPT: fileURLToPath(import.meta.url) }
+    });
+    if (child.error) report(child.error.message);
+    process.exit(child.status ?? 1);
+}
+
+if (process.platform === 'win32') {
+    ensureMsvc();
+    const source = join(dir, 'toolchain.cu');
+    writeFileSync(source, '#include <cstddef>\n#include <cstdint>\n#include <span>\n' +
+                          'static_assert(sizeof(void*) == 8);\nint main() { return 0; }\n');
+    run('toolchain', 'nvcc', ['-std=c++20', '-arch=sm_75', source, '-o', join(dir, 'toolchain.exe')], dir);
 }
 
 const extra = [];
