@@ -137,9 +137,14 @@ __device__ __forceinline__ void store_swizzled_i8x16_as_bf16(uint16_t* dst, int 
 __device__ __forceinline__ uint32_t gqa_fp8x2_to_bf16x2_scaled(uint32_t pair,
                                                                uint32_t sc_bf16x2) {
     const uint32_t b = fp8x::e4m3x2_to_bf16x2(pair);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    return pack_bf16x2(bf16_lo_to_f32(b) * bf16_lo_to_f32(sc_bf16x2),
+                       bf16_hi_to_f32(b) * bf16_hi_to_f32(sc_bf16x2));
+#else
     uint32_t r;
     asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(b), "r"(sc_bf16x2), "r"(0x80008000u));
     return r;
+#endif
 }
 
 __device__ __forceinline__ void store_swizzled_fp8x16_as_bf16(uint16_t* dst, int row, int c,

@@ -3,6 +3,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 
 #include <cmath>
 #include <cstdint>
@@ -146,11 +147,17 @@ __device__ __forceinline__ uint32_t f32x4_to_i8x4(float a, float b, float c, flo
 
 // Sign-magnitude INT8 bytes masked into BF16 subnormals (|q|*2^-133); FMA by 2^127 (+ -0.0) yields exact q*2^-6.
 __device__ __forceinline__ uint32_t i8_sm_lo_to_bf16x2(uint32_t word) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    const float lo = static_cast<float>(word & 127u) * 0.015625f;
+    const float hi = static_cast<float>((word >> 16) & 127u) * 0.015625f;
+    return pack_bf16x2(lo, hi) | ((word & 0x00800080u) << 8);
+#else
     uint32_t r;
     asm("fma.rn.bf16x2 %0, %1, %2, %3;"
         : "=r"(r)
         : "r"(word & 0x807F807Fu), "r"(0x7F007F00u), "r"(0x80008000u));
     return r;
+#endif
 }
 
 __device__ __forceinline__ uint32_t i8_sm_hi_to_bf16x2(uint32_t word) {
@@ -313,7 +320,7 @@ __device__ __forceinline__ float block_reduce_sum_256(float v, float* sm8) {
 }
 
 __device__ __forceinline__ float block_reduce_max_256(float v, float* sm8,
-                                                      float neg_init = -INFINITY) {
+                                                      float neg_init = -CUDART_INF_F) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     v = warp_reduce_max(v);
