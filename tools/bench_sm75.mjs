@@ -37,11 +37,12 @@ async function benchmark(base, model, out, key, replay = false) {
     const headers = { 'Content-Type': 'application/json' };
     if (key) headers.Authorization = 'Bearer ' + key;
     const rows = [];
-    const order = replay ? [2, 1, 2, 3] : [0, 1, 2, 3];
+    const prefix = replay === 'prefix' || replay === 'reference';
+    const order = prefix ? [2] : replay ? [2, 1, 2, 3] : [0, 1, 2, 3];
     for (const i of order) {
         const prompt = prompts[i];
         const request = { model, messages: [{ role: 'user', content: prompt }],
-            reasoning_effort: 'none', temperature: 0, max_tokens: i ? 128 : 16, stream: true,
+            reasoning_effort: 'none', temperature: 0, max_tokens: i && !prefix ? 128 : 16, stream: true,
             stream_options: { include_usage: true } };
         const start = performance.now();
         const res = await fetch(base + '/chat/completions', {
@@ -87,14 +88,59 @@ async function benchmark(base, model, out, key, replay = false) {
             offset: matched, expected: targets[i].slice(matched, matched + 40),
             actual: answer.slice(matched, matched + 40)
         };
+        if (prefix) {
+            row.check = matched === answer.length && matched >= 16 && !reasoning.trim() &&
+                !(usage?.completion_tokens_details?.reasoning_tokens > 0) &&
+                tokens === 16 && finish === 'length' ? 'pass' : 'prefix failed';
+        }
         rows.push(row);
-        writeFileSync(join(out, 'benchmark.json'), JSON.stringify({ suite: replay ? 'replay-v1' : 'copy-v2', base, model, rows }, null, 2));
+        writeFileSync(join(out, 'benchmark.json'), JSON.stringify({ suite: prefix ? 'prefix-v1' : replay ? 'replay-v1' : 'copy-v2', base, model, rows }, null, 2));
         console.log(replay ? 'Step ' + rows.length + ' passage ' + ' ABC'[i] : i ? 'Run ' + i : 'Warmup', 'prompt', usage?.prompt_tokens ?? '?',
             'generated', tokens ?? '?', 'first text', Math.round(row.firstTextMs), 'ms',
             'total', elapsed.toFixed(2), 's', row.totalRate?.toFixed(2) ?? '?', 'end-to-end tok/s',
             'finish', finish ?? '?', row.check);
         if (row.mismatch && i) console.warn('First difference:', JSON.stringify(row.mismatch));
         if (i && row.check !== 'pass') console.warn('Sample:', JSON.stringify((text || reasoning).slice(0, 160)));
+    }
+    if (prefix) {
+        const row = rows[0];
+        const summary = { passed: row.check === 'pass', matched: row.matchChars,
+            prompt: row.usage?.prompt_tokens, output: row.text.slice(0, 100) };
+        // Keep the original streaming path as the control. Requesting logits may change dispatch.
+        if (replay === 'prefix') {
+            try {
+                const { stream_options, ...body } = row.request;
+                const response = await fetch(base + '/chat/completions', {
+                    method: 'POST', headers, redirect: 'error', signal: AbortSignal.timeout(300000),
+                    body: JSON.stringify({ ...body, stream: false, logprobs: true, top_logprobs: 5 })
+                });
+                const data = await response.json();
+                writeFileSync(join(out, 'trace.json'), JSON.stringify(data, null, 2));
+                if (!response.ok) throw Error(data.error?.message || 'HTTP ' + response.status);
+                const choice = data.choices[0];
+                const trace = choice.logprobs?.content || [];
+                const traced = normalize(choice.message.content || '');
+                summary.traceAgrees = traced === normalize(row.text);
+                summary.traceCached = data.usage?.prompt_tokens_details?.cached_tokens ?? null;
+                console.log('Trace:', JSON.stringify(trace.slice(0, 6).map(t => t.token)));
+                if (!summary.traceAgrees) console.warn('Trace output:', JSON.stringify(traced.slice(0, 100)));
+                if (!trace.length) throw Error('No logprobs returned');
+                let decoded = '';
+                for (const token of trace) {
+                    decoded += token.token;
+                    if (!targets[2].startsWith(normalize(decoded))) {
+                        console.log('Mismatch candidates:', JSON.stringify(token.top_logprobs?.map(
+                            t => [t.token, t.logprob])));
+                        break;
+                    }
+                }
+            } catch (err) {
+                summary.traceError = err.message;
+                console.warn('Optional trace failed:', err.message);
+            }
+        }
+        console.log('Prefix:', JSON.stringify(summary));
+        return summary;
     }
     if (replay) {
         const first = normalize(rows[0].text);
@@ -155,12 +201,14 @@ export async function runLocal(exe, flags, out, replay = false) {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-    const [base, model] = process.argv.slice(2);
-    if (!/^http:\/\/(127\.0\.0\.1|localhost):\d+\/v1$/.test(base) || !model)
-        throw Error('Usage: node tools/bench_sm75.mjs http://127.0.0.1:PORT/v1 MODEL_ID');
+    const [base, model, mode] = process.argv.slice(2);
+    if (!/^http:\/\/(127\.0\.0\.1|localhost):\d+\/v1$/.test(base) || !model || (mode && mode !== '--prefix'))
+        throw Error('Usage: node tools/bench_sm75.mjs http://127.0.0.1:PORT/v1 MODEL_ID [--prefix]');
     const dir = fileURLToPath(new URL('../build/sm75/', import.meta.url));
     mkdirSync(dir, { recursive: true });
     const out = mkdtempSync(join(dir, 'external-'));
     console.log('Run directory:', out);
-    await benchmark(base, model, out, process.env.SM75_API_KEY);
+    const result = await benchmark(base, model, out, process.env.SM75_API_KEY,
+        mode === '--prefix' ? 'reference' : false);
+    if (result && !result.passed) process.exitCode = 2;
 }
