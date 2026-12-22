@@ -11,8 +11,8 @@ function fail(message) {
     console.error(message);
     process.exit(1);
 }
-if (!model || (mode && !['--plan-only', '--bench'].includes(mode)) || extra.length) {
-    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench]');
+if (!model || (mode && !['--plan-only', '--bench', '--bench-bf16'].includes(mode)) || extra.length) {
+    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench|--bench-bf16]');
 }
 const path = resolve(model.trim().replace(/^"(.*)"$/, '$1'));
 if (!existsSync(exe)) fail('Build the CLI first with node tools/build_sm75.mjs');
@@ -23,7 +23,7 @@ const out = mkdtempSync(join(dir, 'qwen4-'));
 console.log('Run directory:', out);
 const flags = [path, '--ctx', '2048', '--prefill-chunk', '128', '--max-batch', '1',
     '--vram-budget', 'auto', '--moe-host-budget', 'auto', '--spill-mode', 'auto',
-    '--embed-host', 'on', '--quant', 'kv=int8', '--kv-host-budget', 'off',
+    '--embed-host', 'on', '--quant', mode === '--bench-bf16' ? 'kv=bf16' : 'kv=int8', '--kv-host-budget', 'off',
     '--kv-disk', 'off', '--drafter', 'none', '--no-vision', '--no-cuda-graphs'];
 writeFileSync(join(out, 'flags.json'), JSON.stringify(flags, null, 2));
 
@@ -62,7 +62,7 @@ for (const card of memory.cards) {
 }
 if (mode === '--plan-only') process.exit(0);
 
-if (mode === '--bench') {
+if (mode === '--bench' || mode === '--bench-bf16') {
     const { runLocal } = await import('./bench_sm75.mjs');
     await runLocal(exe, flags, out);
     process.exit(0);
