@@ -1,0 +1,84 @@
+// First inference check on a local checkpoint. No build, downloads or server.
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const dir = fileURLToPath(new URL('../build/sm75/', import.meta.url));
+const exe = join(dir, process.platform === 'win32' ? 'seppia.exe' : 'seppia');
+const [model, mode, ...extra] = process.argv.slice(2);
+function fail(message) {
+    console.error(message);
+    process.exit(1);
+}
+if (!model || (mode && mode !== '--plan-only') || extra.length) {
+    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only]');
+}
+const path = resolve(model.trim().replace(/^"(.*)"$/, '$1'));
+if (!existsSync(exe)) fail('Build the CLI first with node tools/build_sm75.mjs');
+if (!model.trim() || !existsSync(path)) fail('Checkpoint not found: ' + path);
+if (/\.basalt$/i.test(path)) fail('Use the original GGUF or Safetensors directory.');
+mkdirSync(dir, { recursive: true });
+const out = mkdtempSync(join(dir, 'qwen4-'));
+console.log('Run directory:', out);
+const flags = [path, '--ctx', '2048', '--prefill-chunk', '128', '--max-batch', '1',
+    '--vram-budget', 'auto', '--moe-host-budget', 'auto', '--spill-mode', 'auto',
+    '--embed-host', 'on', '--quant', 'kv=int8', '--kv-host-budget', 'off',
+    '--kv-disk', 'off', '--drafter', 'none', '--no-vision', '--no-cuda-graphs'];
+writeFileSync(join(out, 'flags.json'), JSON.stringify(flags, null, 2));
+
+function run(stage, args) {
+    console.log('Running seppia ' + stage);
+    const result = spawnSync(exe, [stage, ...flags, ...args], {
+        encoding: 'utf8', maxBuffer: 32 * 1024 * 1024
+    });
+    const stdout = result.stdout || '';
+    const stderr = result.stderr || '';
+    writeFileSync(join(out, stage + '.log'), stdout + '\n' + stderr);
+    if (result.error) fail(result.error.message);
+    return { stdout, stderr, status: result.status ?? result.signal };
+}
+
+const plan = run('plan', ['--json']);
+let memory;
+try {
+    memory = JSON.parse(plan.stdout);
+} catch {
+    fail('No JSON plan. ' + (plan.stderr || plan.stdout).slice(-2000));
+}
+writeFileSync(join(out, 'plan.json'), plan.stdout);
+if (plan.status !== 0 || memory?.is_feasible !== true) {
+    fail('Stopped before loading weights. ' + (memory?.reject_reason || plan.stderr || plan.status));
+}
+const mib = bytes => Math.round(bytes / 1048576);
+console.log('Plan:', memory.fitted_ctx_tokens, 'tokens, KV', memory.resolved_kv_format,
+            'PLE', memory.resolved_ple_io, 'spill', memory.resolved_spill_mode);
+if (memory.spill_mode_fallback_reason) console.log(memory.spill_mode_fallback_reason);
+console.log('Experts in RAM:', mib(memory.expert_ram_bytes), 'MiB, mapped:',
+            mib(memory.expert_mmap_bytes), 'MiB');
+for (const card of memory.cards) {
+    console.log('GPU', card.device_id, 'expert cache:', mib(card.expert_vram_bytes),
+                'MiB, estimated free:', mib(card.estimated_free_vram_bytes), 'MiB');
+}
+if (mode === '--plan-only') process.exit(0);
+
+const prompts = join(out, 'prompts.json');
+const report = join(out, 'generation.json');
+writeFileSync(prompts, JSON.stringify([{ name: 'capital', prompt:
+    'What is the capital of France? Reply with just the city name.' }]));
+const generated = run('validate', ['--prompts', prompts, '--gen-tokens', '64',
+                                   '--temperature', '0', '--json', report]);
+if (generated.status !== 0 || !existsSync(report)) {
+    fail('Generation failed (' + generated.status + ')\n' +
+         generated.stdout.slice(-1000) + '\n' + generated.stderr.slice(-2000));
+}
+const { items, model_id, gpu_name } = JSON.parse(readFileSync(report, 'utf8'));
+const row = items?.[0];
+if (!row?.token_ids?.length) fail('No tokens generated. Check validate.log.');
+console.log(model_id, gpu_name, 'prompt:', row.prompt_tokens, 'generated:', row.generated_tokens,
+            'TTFT:', row.ttft_s, 's, prefill:', row.prefill_s, 's, decode:', row.decode_s, 's');
+console.log('Output:', JSON.stringify(row.content || row.raw_text));
+if (!/^paris[.!]?$/i.test(row.content?.trim() || '')) {
+    fail('Expected Paris in the final answer. Inspect generation.json for truncation or incorrect output.');
+}
+console.log('PASS greedy smoke test');
