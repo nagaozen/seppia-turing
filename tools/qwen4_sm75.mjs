@@ -1,4 +1,4 @@
-// First inference check on a local checkpoint. No build, downloads or server.
+// First inference check on a local checkpoint. Benchmark mode starts a temporary loopback server.
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -11,8 +11,8 @@ function fail(message) {
     console.error(message);
     process.exit(1);
 }
-if (!model || (mode && mode !== '--plan-only') || extra.length) {
-    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only]');
+if (!model || (mode && !['--plan-only', '--bench'].includes(mode)) || extra.length) {
+    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench]');
 }
 const path = resolve(model.trim().replace(/^"(.*)"$/, '$1'));
 if (!existsSync(exe)) fail('Build the CLI first with node tools/build_sm75.mjs');
@@ -61,6 +61,12 @@ for (const card of memory.cards) {
                 'MiB, estimated free:', mib(card.estimated_free_vram_bytes), 'MiB');
 }
 if (mode === '--plan-only') process.exit(0);
+
+if (mode === '--bench') {
+    const { runLocal } = await import('./bench_sm75.mjs');
+    await runLocal(exe, flags, out);
+    process.exit(0);
+}
 
 const prompts = join(out, 'prompts.json');
 const report = join(out, 'generation.json');
