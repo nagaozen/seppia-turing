@@ -5,9 +5,11 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { librarianPrompt, runLocal } from './bench_sm75.mjs';
 
-const [folder, base, requested] = process.argv.slice(2);
+const [folder, target, requested] = process.argv.slice(2);
+const embed = target === '--embed';
+const base = embed ? undefined : target;
 if (!folder || (base && !/^http:\/\/(127\.0\.0\.1|localhost):\d+\/v1$/.test(base)))
-    throw Error('Usage: node tools/sm75_reference.mjs RUN_DIR [http://127.0.0.1:PORT/v1 [MODEL_ID]]');
+    throw Error('Usage: node tools/sm75_reference.mjs RUN_DIR [--embed | http://127.0.0.1:PORT/v1 [MODEL_ID]]');
 const read = name => JSON.parse(readFileSync(join(resolve(folder), name), 'utf8'));
 const row = read('boundary-tokens.json').items[0];
 const ids = [...row.prompt_ids, ...row.token_ids];
@@ -78,25 +80,53 @@ if (base) {
     const file = read('flags.json')[0];
     const exe = join(dir, process.platform === 'win32' ? 'seppia.exe' : 'seppia');
     if (!existsSync(file) || !existsSync(exe)) throw Error('Original GGUF or CLI missing.');
-    for (const name of ['gpuEmbed', 'directPle']) {
-        const flags = [resolve(file), '--ctx', '2048', '--prefill-chunk', '128', '--max-batch', '1',
+    function planPlacement(name, ctx, reserve) {
+        const flags = [resolve(file), '--ctx', String(ctx), '--prefill-chunk', '128', '--max-batch', '1',
             '--vram-budget', 'auto', '--moe-host-budget', 'auto', '--spill-mode', 'auto',
             '--embed-host', name === 'gpuEmbed' ? 'off' : 'on', '--quant', 'kv=int8',
             '--ple-io', name === 'directPle' ? 'direct' : 'mmap', '--kv-host-budget', 'off',
             '--kv-disk', 'off', '--drafter', 'none', '--no-vision', '--no-cuda-graphs'];
+        if (reserve) flags.push('--vram-reserve', reserve);
+        const plan = spawnSync(exe, ['plan', ...flags, '--json'], { encoding: 'utf8' });
+        if (plan.error) throw plan.error;
+        if (!plan.stdout) throw Error(plan.stderr.slice(-500));
+        const memory = JSON.parse(plan.stdout);
+        save(name + '-plan-' + ctx + '-' + (reserve || 'auto'), { flags, memory });
+        if (plan.status !== 0 || !memory.is_feasible) return { error: memory.reject_reason || plan.stderr.slice(-500) || 'Plan failed' };
+        if (memory.is_embed_host !== (name !== 'gpuEmbed') ||
+            memory.resolved_ple_io !== (name === 'directPle' ? 'direct' : 'mmap'))
+            throw Error('Planner did not select requested placement. Inspect saved plan.');
+        const cacheMiB = Math.round(memory.cards[0].expert_vram_bytes / 1048576);
+        if (memory.fitted_ctx_tokens !== ctx || memory.resolved_kv_format !== 'int8')
+            throw Error('Unexpected context or KV format. Inspect saved plan.');
+        return { flags, cacheMiB, ctx, reserve: reserve || 'auto' };
+    }
+
+    function selectPair() {
+        // Preserve the normal WDDM floor when possible. Never disable the reserve.
+        for (const [ctx, reserve] of [[2048], [512], [2048, '512M'], [512, '512M']]) {
+            const gpuEmbed = planPlacement('gpuEmbed', ctx, reserve);
+            if (gpuEmbed.error) {
+                console.log('GPU plan', ctx, reserve || 'auto', gpuEmbed.error);
+                if (!gpuEmbed.error.includes('insufficient primary VRAM')) throw Error(gpuEmbed.error);
+                continue;
+            }
+            const hostEmbed = planPlacement('hostEmbed', ctx, reserve);
+            if (hostEmbed.error) throw Error(hostEmbed.error);
+            console.log('Matched plans', ctx, 'tokens, reserve', reserve || 'auto');
+            return { gpuEmbed, hostEmbed };
+        }
+        throw Error('No GPU embedding plan fits. See saved plans.');
+    }
+
+    const pair = embed ? selectPair() : null;
+    for (const name of pair ? Object.keys(pair) : ['gpuEmbed', 'directPle']) {
         try {
-            const plan = spawnSync(exe, ['plan', ...flags, '--json'], { encoding: 'utf8' });
-            if (plan.error) throw plan.error;
-            if (!plan.stdout) throw Error(plan.stderr.slice(-500));
-            const memory = JSON.parse(plan.stdout);
-            save(name + '-plan', { flags, memory });
-            if (plan.status !== 0 || !memory.is_feasible) throw Error(memory.reject_reason || 'Plan failed');
-            if (memory.is_embed_host !== (name !== 'gpuEmbed') ||
-                memory.resolved_ple_io !== (name === 'gpuEmbed' ? 'mmap' : 'direct'))
-                throw Error('Planner did not select requested placement. Inspect saved plan.');
-            const cacheMiB = Math.round(memory.cards[0].expert_vram_bytes / 1048576);
+            const placement = pair ? pair[name] : planPlacement(name, 2048);
+            if (placement.error) throw Error(placement.error);
+            const { flags, cacheMiB, ctx, reserve } = placement;
             const result = await runLocal(exe, flags, out, (url, model, key) => query(url, model, key, name));
-            results[name] = { cacheMiB, ...result };
+            results[name] = { ctx, reserve, cacheMiB, ...result };
         } catch (err) {
             results[name] = { error: err.message };
             process.exitCode = 2;
