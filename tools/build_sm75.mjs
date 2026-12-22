@@ -107,5 +107,5 @@ if (process.platform === 'win32' && process.env.VSINSTALLDIR) {
     }
 }
 run('configure', 'cmake', ['--preset', 'sm75', ...extra]);
-run('build', 'cmake', ['--build', '--preset', 'sm75', '--parallel', '4', '--', '-k', '0']);
+run('build', 'cmake', ['--build', '--preset', 'sm75', '--parallel', '1', '--', '-k', '0']);
 run('doctor', join(dir, process.platform === 'win32' ? 'seppia.exe' : 'seppia'), ['doctor']);

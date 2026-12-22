@@ -544,6 +544,17 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/moe/wgemm_int8.cu
     src/kernels/moe/wgemm_q8.cu
   )
+  if(CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)75(-(real|virtual))?(;|$)")
+    # Bound peak ptxas memory without dropping any shapes or formats.
+    set_property(SOURCE src/kernels/moe/wgemm.cu APPEND PROPERTY
+                 COMPILE_DEFINITIONS SEPPIA_WGEMM_SPLIT=1)
+    target_sources(seppia_kernels_moe PRIVATE
+      src/kernels/moe/wgemm_softcap.cu
+      src/kernels/moe/wgemm_down.cu
+    )
+    set_property(SOURCE src/models/nemochonk/kernels/gdp_wy.cu APPEND PROPERTY
+                 COMPILE_DEFINITIONS SEPPIA_GDP_RECURRENT_PREFILL=1)
+  endif()
   seppia_link(seppia_kernels_moe PUBLIC seppia_kernels_common seppia_core_cuda)
 
   seppia_static_library(seppia_kernels_head
