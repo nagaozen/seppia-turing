@@ -8,9 +8,10 @@ import { librarianPrompt, runLocal } from './bench_sm75.mjs';
 const [folder, target, requested] = process.argv.slice(2);
 const embed = target === '--embed';
 const llama = target === '--llama';
-const base = embed || llama ? undefined : target;
+const trace = target === '--trace';
+const base = embed || llama || trace ? undefined : target;
 if (!folder || (base && !/^http:\/\/(127\.0\.0\.1|localhost):\d+\/v1$/.test(base)))
-    throw Error('Usage: node tools/sm75_reference.mjs RUN_DIR [--llama [EXE] | --embed | http://127.0.0.1:PORT/v1 [MODEL_ID]]');
+    throw Error('Usage: node tools/sm75_reference.mjs RUN_DIR [--trace | --llama [EXE] | --embed | http://127.0.0.1:PORT/v1 [MODEL_ID]]');
 const read = name => JSON.parse(readFileSync(join(resolve(folder), name), 'utf8'));
 const row = read('boundary-tokens.json').items[0];
 const ids = [...row.prompt_ids, ...row.token_ids];
@@ -126,13 +127,21 @@ if (llama) {
     }
 
     const pair = embed ? selectPair() : null;
-    for (const name of pair ? Object.keys(pair) : ['gpuEmbed', 'directPle']) {
+    if (trace) process.env.SEPPIA_SM75_TRACE = join(out, 'layers.csv');
+    for (const name of trace ? ['trace'] : pair ? Object.keys(pair) : ['gpuEmbed', 'directPle']) {
         try {
             const placement = pair ? pair[name] : planPlacement(name, 2048);
             if (placement.error) throw Error(placement.error);
             const { flags, cacheMiB, ctx, reserve } = placement;
             const result = await runLocal(exe, flags, out, (url, model, key) => query(url, model, key, name));
             results[name] = { ctx, reserve, cacheMiB, ...result };
+            if (trace) {
+                if (result.cached !== 0) throw Error('Expected uncached replay');
+                const { summarize } = await import('./sm75_layers.mjs');
+                const summary = summarize(readFileSync(process.env.SEPPIA_SM75_TRACE, 'utf8'), ids);
+                save('layers', summary);
+                console.log('Layers:', JSON.stringify(summary));
+            }
         } catch (err) {
             results[name] = { error: err.message };
             process.exitCode = 2;
