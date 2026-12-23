@@ -91,19 +91,25 @@ void dispatch_stage_with_misses(Ctx& c, const weights::Expert& experts, bool is_
             ? (c.is_measuring() ? std::min(k_prefill_stage_slots, shape.experts)
                                 : std::min(k_prefill_stage_slots, std::max(1, miss->max_misses)))
             : 0;
-    StageBinding stage{};
-    kernels::moe::RouteWork batch_work = work;
-    std::int32_t* batch_count = nullptr;
-    if (reserve_stage) {
-        stage = bind_stage(c, experts, *miss->cache, is_gate_up, stage_slots);
+    const auto* pipe = reserve_stage ? miss->cache->pipeline : nullptr;
+    struct Bank {
+        StageBinding stage{};
+        kernels::moe::RouteWork work{};
+        std::int32_t* count = nullptr;
+    } banks[2];
+    const int bank_count = pipe ? 2 : 1;
+    for (int i = 0; reserve_stage && i < bank_count; ++i) {
+        auto& bank = banks[i];
+        bank.stage = bind_stage(c, experts, *miss->cache, is_gate_up, stage_slots);
         const std::size_t tile_ws_bytes =
             static_cast<std::size_t>(miss->max_tiles) * sizeof(kernels::moe::TileDesc) +
             2 * sizeof(std::int32_t);
         auto bws = c.alloc_ws(tile_ws_bytes);
         if (!c.is_measuring()) {
-            batch_work.tiles = static_cast<kernels::moe::TileDesc*>(bws.data);
-            batch_work.tiles_n = reinterpret_cast<std::int32_t*>(batch_work.tiles + miss->max_tiles);
-            batch_count = batch_work.tiles_n + 1;
+            bank.work = work;
+            bank.work.tiles = static_cast<kernels::moe::TileDesc*>(bws.data);
+            bank.work.tiles_n = reinterpret_cast<std::int32_t*>(bank.work.tiles + miss->max_tiles);
+            bank.count = bank.work.tiles_n + 1;
         }
     }
     if (c.is_measuring()) return;
@@ -115,12 +121,32 @@ void dispatch_stage_with_misses(Ctx& c, const weights::Expert& experts, bool is_
     }
     if (miss->max_misses <= 0) return;
     const int batches = math::ceil_div(miss->max_misses, stage_slots);
+    const auto producer = pipe ? pipe->stream : c.stream;
+    if (pipe) {
+        // Fence route construction and previous uses of this scratch arena.
+        CUDA_CHECK(cudaEventRecord(pipe->consumed[0], c.stream));
+        CUDA_CHECK(cudaStreamWaitEvent(producer, pipe->consumed[0], 0));
+        if (std::getenv("SEPPIA_SM75_AUDIT_SPILL"))
+            std::fprintf(stderr, "[sm75-overlap] batches=%d\n", batches);
+    }
     for (int b = 0; b < batches; ++b) {
+        const int i = b % bank_count;
+        auto& bank = banks[i];
+        if (pipe && b >= bank_count)
+            CUDA_CHECK(cudaStreamWaitEvent(producer, pipe->consumed[i], 0));
         kernels::moe::cache::stage_batch(
             shape.experts, miss->miss_work->tiles, miss->miss_work->tiles_n, miss->miss_experts,
-            miss->miss_exp_n, b * stage_slots, stage_slots, batch_work.tiles, batch_work.tiles_n,
-            batch_count, stage.planes, policy.sms, c.stream);
-        launch_fn(stage.experts, batch_work);
+            miss->miss_exp_n, b * stage_slots, stage_slots, bank.work.tiles, bank.work.tiles_n,
+            bank.count, bank.stage.planes, policy.sms, producer);
+        if (pipe) {
+            CUDA_CHECK(cudaEventRecord(pipe->ready[i], producer));
+            CUDA_CHECK(cudaStreamWaitEvent(c.stream, pipe->ready[i], 0));
+        }
+        launch_fn(bank.stage.experts, bank.work);
+        // Only fence banks that will be reused. The final ready wait joins
+        // the producer back into the compute stream before scratch reuse.
+        if (pipe && b + bank_count < batches)
+            CUDA_CHECK(cudaEventRecord(pipe->consumed[i], c.stream));
     }
 }
 

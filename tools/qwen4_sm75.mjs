@@ -14,8 +14,8 @@ function fail(message) {
     console.error(message);
     process.exit(1);
 }
-if (!model || (mode && !childRun && !['--plan-only', '--bench-spill', '--bench-split', '--serve-split', '--serve-hybrid', '--bench', '--bench-256', '--bench-no-cache', '--bench-native', '--serve-no-cache', '--bench-bf16', '--diagnose', '--isolate', '--boundary'].includes(mode)) || extra.length !== (childRun ? 1 : 0)) {
-    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench-spill|--bench-split|--serve-split|--serve-hybrid|--bench|--bench-256|--bench-no-cache|--bench-native|--serve-no-cache|--bench-bf16|--diagnose|--isolate|--boundary]');
+if (!model || (mode && !childRun && !['--plan-only', '--bench-spill', '--bench-split', '--bench-overlap', '--serve-overlap', '--serve-split', '--serve-hybrid', '--bench', '--bench-256', '--bench-no-cache', '--bench-native', '--serve-no-cache', '--bench-bf16', '--diagnose', '--isolate', '--boundary'].includes(mode)) || extra.length !== (childRun ? 1 : 0)) {
+    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench-spill|--bench-split|--bench-overlap|--serve-overlap|--serve-split|--serve-hybrid|--bench|--bench-256|--bench-no-cache|--bench-native|--serve-no-cache|--bench-bf16|--diagnose|--isolate|--boundary]');
 }
 const path = resolve(model.trim().replace(/^"(.*)"$/, '$1'));
 if (!existsSync(exe)) fail('Build the CLI first with node tools/build_sm75.mjs');
@@ -59,9 +59,9 @@ if (mode === '--bench-native') {
 const out = childRun ? join(extra[0], chunk || mode.slice(9)) : mkdtempSync(join(dir, 'qwen4-'));
 if (childRun) mkdirSync(out);
 console.log('Run directory:', out);
-if (mode === '--bench-spill' || mode === '--bench-split') {
+if (mode === '--bench-spill' || mode === '--bench-split' || mode === '--bench-overlap') {
     const { compare } = await import('./bench_spill.mjs');
-    compare(fileURLToPath(import.meta.url), path, out, mode === '--bench-split');
+    compare(fileURLToPath(import.meta.url), path, out, mode === '--bench-split', mode === '--bench-overlap');
     process.exit(0);
 }
 if (mode === '--diagnose' || mode === '--isolate') {
@@ -79,8 +79,9 @@ if (mode === '--diagnose' || mode === '--isolate') {
     console.log(isolate ? 'Isolation:' : 'Diagnosis:', JSON.stringify(results));
     process.exit(Object.values(results).every(r => r.passed) ? 0 : 2);
 }
-const split = mode === '--serve-split';
+const split = mode === '--serve-split' || mode === '--serve-overlap';
 const serve = mode === '--serve-no-cache' || mode === '--serve-hybrid' || split;
+if (serve) process.env.SEPPIA_SM75_OVERLAP = mode === '--serve-overlap' ? '1' : '0';
 if (serve) process.env.SEPPIA_SM75_GPU_PREFILL = split ? '1' : '0';
 const noCache = mode === '--bench-no-cache' || serve;
 const spill = split || mode === '--serve-hybrid' ? 'hybrid' :

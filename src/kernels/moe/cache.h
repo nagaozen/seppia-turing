@@ -29,6 +29,14 @@ struct Stats {
     unsigned long long misses = 0;
 };
 
+// Host-only, non-owning handles. The spill runtime owns the stream and
+// events for the lifetime of the selective prefill views.
+struct StagePipeline {
+    cudaStream_t stream = nullptr;
+    cudaEvent_t ready[2]{};
+    cudaEvent_t consumed[2]{};
+};
+
 struct Table {
     int32_t* expert_slot = nullptr;
     int32_t* slot_expert = nullptr;
@@ -45,6 +53,8 @@ struct Table {
     bool has_remapped = false;
     Plane planes[k_max_planes]{};
     int plane_count = 0;
+
+    const StagePipeline* pipeline = nullptr;
 
     bool is_backed() const noexcept { return slots > 0 || fetch_scratch_slots > 0; }
     bool active() const noexcept {
