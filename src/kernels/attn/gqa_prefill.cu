@@ -108,7 +108,11 @@ gqa_prefill_dense_tc_kernel(const uint16_t* __restrict__ q, const uint16_t* __re
         for (int nt = 0; nt < k_pf_bc / 8; ++nt) {
             sc[nt][0] = sc[nt][1] = sc[nt][2] = sc[nt][3] = 0.0f;
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+#pragma unroll 1
+#else
 #pragma unroll 2
+#endif
         for (int kk = 0; kk < k_dch / 2; ++kk) {
             uint32_t qa[4];
             ldmatrix_x4(qa, s_q + swizzle_chunk<k_dch>(warp * 16 + (lane & 15),

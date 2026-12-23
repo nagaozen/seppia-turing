@@ -20,7 +20,12 @@ for %%K in (gqa_decode gqa_prefill) do (
     nvcc %FLAGS% -c src\kernels\attn\%%K.cu -o "%OUT%\%%K.obj"
     if errorlevel 1 goto failed
 )
-echo PASS: Q8 wrappers and FP8 conversion executed and GQA sources compiled
+echo Testing dense BF16 GQA prefill against CPU attention
+nvcc %FLAGS% tools\sm75_gqa.cu "%OUT%\gqa_prefill.obj" -o "%OUT%\gqa.exe"
+if errorlevel 1 goto failed
+"%OUT%\gqa.exe"
+if errorlevel 1 goto failed
+echo PASS: Q8, FP8 and BF16 prefill executed, GQA decode compiled
 popd
 exit /b 0
 :failed
