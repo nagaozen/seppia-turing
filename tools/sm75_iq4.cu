@@ -1,4 +1,4 @@
-#include "kernels/moe/common.cuh"
+#include "kernels/moe/kquant_down_codec.cuh"
 
 #include <bit>
 #include <cmath>
@@ -119,12 +119,42 @@ struct Device {
     ~Device() { IQ_CHECK(cudaFree(p)); }
 };
 
+__global__ void probe_fma(float2* out) {
+    const int i = static_cast<int>(threadIdx.x) - 128;
+    const auto a = __floats2bfloat162_rn(float(i), float(1 - i));
+    const auto b = __floats2bfloat162_rn(1.0078125f, -0.99609375f);
+    const auto c = __floats2bfloat162_rn(-0.5f, 0.125f);
+    out[threadIdx.x] = __bfloat1622float2(
+        seppia::kernels::moe::detail::kquant_bf16_fma2(a, b, c));
+}
+
+bool check_fma() {
+    std::vector<float2> results(256);
+    Device<float2> out(results);
+    probe_fma<<<1, 256>>>(out.p);
+    IQ_CHECK(cudaGetLastError());
+    out.read(results);
+    for (int i = -128; i < 128; ++i) {
+        const float2 got = results[i + 128];
+        const float x = rounded(std::fma(float(i), 1.0078125f, -0.5f));
+        const float y = rounded(std::fma(float(1 - i), -0.99609375f, 0.125f));
+        if (got.x != x || got.y != y) {
+            std::fprintf(stderr, "BF16 pair %d expected (%g,%g) got (%g,%g)\n",
+                         i + 128, x, y, got.x, got.y);
+            return false;
+        }
+    }
+    std::puts("PASS: 512 BF16 multiply-add outputs");
+    return true;
+}
+
 }  // namespace
 
 int main() {
     namespace k = seppia::kernels;
     cudaDeviceProp prop{};
     IQ_CHECK(cudaGetDeviceProperties(&prop, 0));
+    if (!check_fma()) return 4;
     k::moe::LaunchPolicy policy{};
     policy.cc = prop.major * 10 + prop.minor;
     policy.sms = prop.multiProcessorCount;
