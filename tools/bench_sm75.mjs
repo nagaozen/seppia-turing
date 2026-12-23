@@ -6,12 +6,26 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 
-const prompts = [
-    'Warmup. Count upwards from 1, separating numbers with commas.',
-    'Alpha. Count upwards from 100 to 300, separating numbers with commas.',
-    'Bravo. Count upwards from 200 to 400, separating numbers with commas.',
-    'Charlie. Count upwards from 300 to 500, separating numbers with commas.'
+// Rotate the starting paragraph so requests do not share a long cached prefix.
+const paragraphs = [
+    'The ferry reached the island just before sunrise. A baker carried two baskets down the wooden ramp while the crew unloaded a small green tractor. Across the harbor, three children stood on the rocks and watched a seal swim between the boats. By the time the market opened, the fog had lifted and the hills were visible again.',
+    'At noon the librarian found a folded map inside an old book about trains. Someone had marked a trail in blue pencil and drawn a tiny star beside the river. She called the local museum and learned that a railway bridge once crossed the water there. Its last passenger train ran on a cold morning in March.',
+    'Rain began to fall as the team finished the last section of the garden wall. Luis put the tools in the shed and covered the fresh mortar with a sheet of plastic. His sister brought hot tea from the kitchen. They sat under the porch roof and made a list of plants to buy at the nursery on Saturday.'
 ];
+const targets = ['A quiet morning in the city.', ...paragraphs.map((_, i) =>
+    [...paragraphs.slice(i), ...paragraphs.slice(0, i)].join(' '))];
+const prompts = targets.map(t => 'Copy the following passage exactly. Return only the passage, without quotes or commentary.\n\n' + t);
+const normalize = s => s.trim().replace(/\s+/g, ' ');
+
+function check(row, target) {
+    const answer = normalize(row.text);
+    if (row.reasoning.trim() || row.usage?.completion_tokens_details?.reasoning_tokens > 0)
+        return 'unexpected reasoning';
+    if (answer.length < 256 || !target.startsWith(answer)) return 'incorrect or short copy';
+    if (row.usage?.completion_tokens !== 128) return 'expected 128 reported tokens';
+    if (row.finish !== 'length') return 'expected length finish';
+    return 'pass';
+}
 
 async function benchmark(base, model, out, key) {
     const headers = { 'Content-Type': 'application/json' };
@@ -19,7 +33,7 @@ async function benchmark(base, model, out, key) {
     const rows = [];
     for (const [i, prompt] of prompts.entries()) {
         const request = { model, messages: [{ role: 'user', content: prompt }],
-            temperature: 0, max_tokens: i ? 128 : 16, stream: true,
+            reasoning_effort: 'none', temperature: 0, max_tokens: i ? 128 : 16, stream: true,
             stream_options: { include_usage: true } };
         const start = performance.now();
         const res = await fetch(base + '/chat/completions', {
@@ -55,20 +69,23 @@ async function benchmark(base, model, out, key) {
         const elapsed = (end - start) / 1000;
         const row = { request, usage, timings, finish, text, reasoning, elapsed,
             firstTextMs: first - start, totalRate: tokens > 0 ? tokens / elapsed : null };
+        row.expected = targets[i];
+        row.check = i ? check(row, targets[i]) : 'warmup';
         rows.push(row);
-        writeFileSync(join(out, 'benchmark.json'), JSON.stringify({ base, model, rows }, null, 2));
+        writeFileSync(join(out, 'benchmark.json'), JSON.stringify({ suite: "copy-v2", base, model, rows }, null, 2));
         console.log(i ? 'Run ' + i : 'Warmup', 'prompt', usage?.prompt_tokens ?? '?',
             'generated', tokens ?? '?', 'first text', Math.round(row.firstTextMs), 'ms',
             'total', elapsed.toFixed(2), 's', row.totalRate?.toFixed(2) ?? '?', 'end-to-end tok/s',
-            'finish', finish ?? '?');
+            'finish', finish ?? '?', row.check);
+        if (i && row.check !== 'pass') console.warn('Sample:', JSON.stringify((text || reasoning).slice(0, 160)));
     }
     const measured = rows.slice(1);
     const median = name => measured.map(r => r[name]).sort((a,b) => a-b)[1];
-    console.log('Median first text:', Math.round(median('firstTextMs')), 'ms');
-    if (measured.every(r => r.usage?.completion_tokens === 128)) {
+    if (measured.every(r => r.check === 'pass')) {
+        console.log('Median first text:', Math.round(median('firstTextMs')), 'ms');
         console.log('Median end-to-end:', median('totalRate').toFixed(2), 'tok/s');
     } else {
-        console.warn('Incomplete or missing token counts. Skipping fixed-length comparison.');
+        throw Error('Invalid copy-v2 run. No comparison. Inspect benchmark.json in ' + out);
     }
     console.log('Last output sample:', (measured.at(-1).text || measured.at(-1).reasoning).slice(0, 120));
 }
