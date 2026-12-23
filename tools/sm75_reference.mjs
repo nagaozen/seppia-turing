@@ -9,9 +9,10 @@ const [folder, target, requested] = process.argv.slice(2);
 const embed = target === '--embed';
 const llama = target === '--llama';
 const trace = target === '--trace';
-const base = embed || llama || trace ? undefined : target;
+const verify = target === '--verify';
+const base = embed || llama || trace || verify ? undefined : target;
 if (!folder || (base && !/^http:\/\/(127\.0\.0\.1|localhost):\d+\/v1$/.test(base)))
-    throw Error('Usage: node tools/sm75_reference.mjs RUN_DIR [--trace | --llama [EXE] | --embed | http://127.0.0.1:PORT/v1 [MODEL_ID]]');
+    throw Error('Usage: node tools/sm75_reference.mjs RUN_DIR [--verify | --trace | --llama [EXE] | --embed | http://127.0.0.1:PORT/v1 [MODEL_ID]]');
 const read = name => JSON.parse(readFileSync(join(resolve(folder), name), 'utf8'));
 const row = read('boundary-tokens.json').items[0];
 const ids = [...row.prompt_ids, ...row.token_ids];
@@ -73,7 +74,7 @@ async function query(url, model, key, name) {
     const lp = choice.logprobs;
     return { mode: 'raw IDs', prompt: count, cached: data.usage?.prompt_tokens_details?.cached_tokens ?? null,
         text: choice.text, third: lp?.tokens?.[0] ?? null, logprob: lp?.token_logprobs?.[0] ?? null,
-        expectedPrefix: /^ the\b/.test(choice.text) };
+        expectedPrefix: lp?.tokens?.[0] != null ? lp.tokens[0] === ' the' : /^ the\b/.test(choice.text) };
 }
 
 if (llama) {
@@ -128,13 +129,25 @@ if (llama) {
 
     const pair = embed ? selectPair() : null;
     if (trace) process.env.SEPPIA_SM75_TRACE = join(out, 'layers.csv');
-    for (const name of trace ? ['trace'] : pair ? Object.keys(pair) : ['gpuEmbed', 'directPle']) {
+    if (verify) delete process.env.SEPPIA_SM75_TRACE;
+    for (const name of verify ? ['untraced'] : trace ? ['trace'] : pair ? Object.keys(pair) : ['gpuEmbed', 'directPle']) {
         try {
             const placement = pair ? pair[name] : planPlacement(name, 2048);
             if (placement.error) throw Error(placement.error);
             const { flags, cacheMiB, ctx, reserve } = placement;
             const result = await runLocal(exe, flags, out, (url, model, key) => query(url, model, key, name));
             results[name] = { ctx, reserve, cacheMiB, ...result };
+            if (verify) {
+                // Preserve the control even if the independent benchmark fails.
+                save('comparison', results);
+                console.log('Untraced replay:', JSON.stringify(results[name]));
+                if (result.cached !== 0 || result.third !== ' the' ||
+                    result.text.trimStart() !== 'the librarian found a')
+                    throw Error('Uncached four-token replay did not match llama.cpp. Skipping benchmark.');
+                console.log('PASS untraced replay. Starting copy-v2 on a fresh server.');
+                await runLocal(exe, flags, out);
+                results.copyV2 = 'pass';
+            }
             if (trace) {
                 if (result.cached !== 0) throw Error('Expected uncached replay');
                 const { summarize } = await import('./sm75_layers.mjs');
@@ -143,7 +156,7 @@ if (llama) {
                 console.log('Layers:', JSON.stringify(summary));
             }
         } catch (err) {
-            results[name] = { error: err.message };
+            results[name] = { ...results[name], error: err.message };
             process.exitCode = 2;
         }
         console.log(name, JSON.stringify(results[name]));
