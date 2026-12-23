@@ -44,7 +44,7 @@ function run(stage, command, args) {
                 if (seen.has(key) || count >= 5) continue;
                 seen.add(key);
                 count++;
-                report(line.slice(0, 500));
+                report(key.slice(0, 500));
             }
         }
         if (stage !== 'build' || count === 0) report(lines.slice(-10).map(x => x.slice(0, 400)).join('\n'));
@@ -64,5 +64,5 @@ if (process.platform === 'win32' && process.env.VSINSTALLDIR) {
     }
 }
 run('configure', 'cmake', ['--preset', 'sm75', ...extra]);
-run('build', 'cmake', ['--build', '--preset', 'sm75', '--', '-k', '8']);
+run('build', 'cmake', ['--build', '--preset', 'sm75', '--parallel', '4', '--', '-k', '0']);
 run('doctor', join(dir, process.platform === 'win32' ? 'seppia.exe' : 'seppia'), ['doctor']);

@@ -1,4 +1,5 @@
 #include "kernels/head/pruned_unembed.h"
+#include "kernels/common/mma.cuh"
 
 #include "core/cuda_check.h"
 #include "core/check.h"
@@ -98,7 +99,16 @@ ScratchView bind_view(const Workspace& ws, int max_m, int rows) {
 // d[0..3] = 2x2 s32 popc(a^b) per lane (rows g, g+8; cols 2*t, 2*t+1); a=4x32b, b=2x32b.
 __device__ __forceinline__ void mma_m16n8k256_b1_xor(int32_t (&d)[4], const uint32_t (&a)[4],
                                                      uint32_t b0, uint32_t b1) {
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1000
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    // Two row groups, each accumulating the lower and upper 128 bits of K.
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int r = 2 * (j & 1);
+        asm volatile("mma.sync.aligned.m8n8k128.row.col.s32.b1.b1.s32.xor.popc "
+                     "{%0,%1}, {%2}, {%3}, {%0,%1};"
+                     : "+r"(d[r]), "+r"(d[r + 1]) : "r"(a[j]), "r"(j < 2 ? b0 : b1));
+    }
+#elif !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 1000
     asm volatile("mma.sync.aligned.m16n8k256.row.col.s32.b1.b1.s32.xor.popc "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
@@ -114,10 +124,14 @@ __device__ __forceinline__ void mma_m16n8k256_b1_xor(int32_t (&d)[4], const uint
 // mma.m16n8k32 lane map: d[0..3] = (g, g+8) x (2*t, 2*t+1); a=4x(4xs8), b=2x(4xs8).
 __device__ __forceinline__ void mma_m16n8k32_s8(int32_t (&d)[4], const uint32_t (&a)[4],
                                                 uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    ::seppia::kernels::mma_m16n8k32_s8(d, a, b0, b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ uint32_t unpack_4bits_to_s8x4(uint32_t word, int shift) {
