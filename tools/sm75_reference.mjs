@@ -7,9 +7,10 @@ import { librarianPrompt, runLocal } from './bench_sm75.mjs';
 
 const [folder, target, requested] = process.argv.slice(2);
 const embed = target === '--embed';
-const base = embed ? undefined : target;
+const llama = target === '--llama';
+const base = embed || llama ? undefined : target;
 if (!folder || (base && !/^http:\/\/(127\.0\.0\.1|localhost):\d+\/v1$/.test(base)))
-    throw Error('Usage: node tools/sm75_reference.mjs RUN_DIR [--embed | http://127.0.0.1:PORT/v1 [MODEL_ID]]');
+    throw Error('Usage: node tools/sm75_reference.mjs RUN_DIR [--llama [EXE] | --embed | http://127.0.0.1:PORT/v1 [MODEL_ID]]');
 const read = name => JSON.parse(readFileSync(join(resolve(folder), name), 'utf8'));
 const row = read('boundary-tokens.json').items[0];
 const ids = [...row.prompt_ids, ...row.token_ids];
@@ -74,7 +75,12 @@ async function query(url, model, key, name) {
         expectedPrefix: /^ the\b/.test(choice.text) };
 }
 
-if (base) {
+if (llama) {
+    const file = resolve(read('flags.json')[0]);
+    if (!existsSync(file)) throw Error('Original GGUF missing: ' + file);
+    const { llamaReference } = await import('./sm75_llama.mjs');
+    results.llama = await llamaReference(requested || 'llama-server', file, ids, out, save);
+} else if (base) {
     results.external = await query(base, requested, process.env.SM75_API_KEY, 'external');
 } else {
     const file = read('flags.json')[0];
