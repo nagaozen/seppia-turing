@@ -1,3 +1,4 @@
+#include "models/qwen4/sm75_trace.h"
 #include "models/common/head_policy.h"
 #include "models/qwen4/internal.h"
 
@@ -2793,12 +2794,19 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
     const int hc_count = eff_hc_count(model_);
     const int full_iv = eff_full_interval(model_);
 
+    auto trace = [&](const char* stage) {
+        if (!is_prefill || c.is_measuring() || prefill_slices.size() > 1) return;
+        const int start = prefill_slices.empty() ? pos0 : prefill_slices.front().start_pos;
+        trace_sm75_rows(hc_state.data, tokens, hidden * hc_count, start, layer_idx, stage, c.stream);
+    };
+    if (layer_idx == 0) trace("embed");
     if (lw.has_ple) {
         run_ple_layer(c, lw, hc_state, tokens, deferred, ple_tokens_dev, slot_id, prefill_slices,
                       batch_slots);
         hc_norm_valid = false;
         hc_q8_valid = false;
         if (hc_cache != nullptr) hc_cache->valid = false;
+        trace("ple");
     }
 
     const int prev_slot =
@@ -2864,6 +2872,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
             }
             hc_norm_valid = true;
         }
+        trace(lw.full_attn ? "qsa" : "gdn");
     }
 
     {
@@ -2892,6 +2901,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                             next_hc);
         hc_norm_valid = (hc_cache == nullptr) && (next_norm_w != nullptr);
         hc_q8_valid = hc_norm_valid && next_q8;
+        trace("moe");
     }
 }
 
