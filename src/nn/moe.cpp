@@ -151,6 +151,10 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
                     !force_bf16);
             }
         }
+        if (policy.cc == 75 && kind == PrefillGemmKind::bf16) {
+            perf::state().moe_mma.hit(false, force_bf16 ? "forced bf16" : "bf16 dequant MMA",
+                                      false);
+        }
         if (kind == PrefillGemmKind::bf16 && fmt != weights::ExpertFormat::bf16 && !force_bf16) {
             perf::state().note("moe_prefill_bf16_fallback",
                                "nn::MoE quantized prefill fell back to bf16 dequant");
