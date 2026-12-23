@@ -2723,17 +2723,20 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
 
     const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
                       &cfg_.profile.precision.paths, shape};
-    const kernels::moe::cache::Table* const cache_ptr =
-        (!use_spill_moe && cache.is_backed()) ? &cache : nullptr;
+    const auto* cache_ptr = use_spill_moe
+        ? weights_->spill_moe->prefill_cache(lw.moe.spill_index)
+        : (cache.is_backed() ? &cache : nullptr);
     nn::PrefillMissStage spill_stage{};
     const nn::PrefillMissStage* spill_stage_ptr = nullptr;
     nn::Tensor<int32_t> spill_top_idx{};
     if (use_spill_moe) {
-        if (!c.is_measuring() && spill_staged_prefill) {
-            spill_stage =
-                state_->active_spill_prefill->stage_layer(lw.moe.spill_index, c.stream);
+        if (cache_ptr == nullptr) {
+            if (!c.is_measuring() && spill_staged_prefill) {
+                spill_stage =
+                    state_->active_spill_prefill->stage_layer(lw.moe.spill_index, c.stream);
+            }
+            spill_stage_ptr = &spill_stage;
         }
-        spill_stage_ptr = &spill_stage;
         spill_top_idx = c.alloc<int32_t>(tokens, shape.top_k);
     }
     if (hc_cache != nullptr && moe.can_prefill_routed(tokens, cache_ptr, spill_stage_ptr)) {

@@ -1,3 +1,4 @@
+#include "models/common/spill/packed.h"
 #include "models/common/spill/host.h"
 
 #include "core/check.h"
@@ -100,7 +101,16 @@ void dispatch_matvec_bf16(CpuMoeIsa isa, const uint8_t* w_base, int row_begin, i
 }
 
 void dispatch_matvec_f32(CpuMoeIsa isa, const uint8_t* w_base, int row_begin, int row_end, int cols,
-                         const float* x_f32, int nt, float* y_out, int y_stride) noexcept {
+                         const float* x_f32, int nt, float* y_out, int y_stride,
+                         kernels::ExpertFormat fmt = kernels::ExpertFormat::mxfp4) noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (packed_spill::supported(fmt)) {
+        detail::packed_matvec_avx2(fmt, w_base, row_begin, row_end, cols, x_f32, nt, y_out, y_stride);
+        return;
+    }
+#else
+    (void)fmt;
+#endif
     if (isa == CpuMoeIsa::avx512_vnni) {
         detail::mxfp4_matvec_avx512_f32(w_base, row_begin, row_end, cols, x_f32, nt, y_out,
                                         y_stride);
@@ -1083,7 +1093,7 @@ struct alignas(64) ExpertPool::Impl {
                                              nt, gu_tmp, chunk_cols);
                     } else {
                         dispatch_matvec_f32(job.isa, w13_e, c0, c1, job.shape.hidden, x_f32_ptr, nt,
-                                            gu_tmp, chunk_cols);
+                                            gu_tmp, chunk_cols, job.host_expert.w13_format);
                     }
                     for (int t = 0; t < nt; ++t) {
                         float* dst = act_f32_all.as<float>() +
@@ -1100,7 +1110,7 @@ struct alignas(64) ExpertPool::Impl {
                                              x_bf16_ptr, nt, gu_tmp, gu_rows);
                     } else {
                         dispatch_matvec_f32(job.isa, w13_e, 2 * c0, 2 * c1, job.shape.hidden,
-                                            x_f32_ptr, nt, gu_tmp, gu_rows);
+                                            x_f32_ptr, nt, gu_tmp, gu_rows, job.host_expert.w13_format);
                     }
                     for (int t = 0; t < nt; ++t) {
                         float* dst = act_f32_all.as<float>() +
@@ -1121,10 +1131,10 @@ struct alignas(64) ExpertPool::Impl {
                                              u_tmp, chunk_cols);
                     } else {
                         dispatch_matvec_f32(job.isa, w13_e, c0, c1, job.shape.hidden, x_f32_ptr, nt,
-                                            g_tmp, chunk_cols);
+                                            g_tmp, chunk_cols, job.host_expert.w13_format);
                         dispatch_matvec_f32(job.isa, w13_e, job.shape.inter + c0,
                                             job.shape.inter + c1, job.shape.hidden, x_f32_ptr, nt,
-                                            u_tmp, chunk_cols);
+                                            u_tmp, chunk_cols, job.host_expert.w13_format);
                     }
                     for (int t = 0; t < nt; ++t) {
                         float* dst = act_f32_all.as<float>() +
@@ -1167,8 +1177,7 @@ struct alignas(64) ExpertPool::Impl {
         const auto [r0, r1] = partition_rows_quarter_tail(job.shape.hidden, job.pd, part_idx);
         const int chunk_rows = r1 - r0;
         if (chunk_rows <= 0) return;
-        const int i_blocks = job.shape.inter / k_mxfp4_qk;
-        const std::size_t row_bytes = static_cast<std::size_t>(i_blocks) * k_mxfp4_block_bytes;
+        const auto row_bytes = packed_spill::row_bytes(job.host_expert.w2_format, job.shape.inter);
         const auto* w2_e = static_cast<const uint8_t*>(job.host_expert.w2) +
                            static_cast<std::size_t>(e) * job.w2_stride_bytes;
         const uint8_t* warm_ptr = w2_e + static_cast<std::size_t>(r0) * row_bytes;
@@ -1198,7 +1207,7 @@ struct alignas(64) ExpertPool::Impl {
                     const float* a_ptr = act_f32_all.as<float>() +
                                          static_cast<std::size_t>(pid) * job.shape.inter;
                     dispatch_matvec_f32(job.isa, w2_e, r0, r1, job.shape.inter, a_ptr, 1, dst,
-                                        chunk_rows);
+                                        chunk_rows, job.host_expert.w2_format);
                 }
                 continue;
             }
@@ -1223,7 +1232,7 @@ struct alignas(64) ExpertPool::Impl {
                                 static_cast<std::size_t>(job.shape.inter) * sizeof(float));
                 }
                 dispatch_matvec_f32(job.isa, w2_e, r0, r1, job.shape.inter, a_tile, nt, d_tmp,
-                                    chunk_rows);
+                                    chunk_rows, job.host_expert.w2_format);
             }
             for (int t = 0; t < nt; ++t) {
                 const int pid = st.pair_indices[p0 + t];
@@ -1347,11 +1356,11 @@ void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::Mo
                  "ExpertPool::run_layer: invalid inter dim");
     SEPPIA_CHECK(shape.top_k > 0 && rows * shape.top_k <= impl_->max_pairs,
                  "ExpertPool::run_layer: rows * top_k exceeds capacity");
-    SEPPIA_CHECK(host_expert.w13_format == kernels::ExpertFormat::mxfp4 &&
-                     host_expert.w2_format == kernels::ExpertFormat::mxfp4 &&
-                     host_expert.w13_layout == kernels::ExpertLayout::row_major &&
-                     host_expert.w2_layout == kernels::ExpertLayout::row_major,
-                 "ExpertPool::run_layer: only MXFP4 row_major supported");
+    SEPPIA_CHECK(packed_spill::valid(host_expert, shape, w13_stride_bytes, w2_stride_bytes),
+                 "ExpertPool: invalid expert format, layout or stride");
+    const bool packed = packed_spill::supported(host_expert.w13_format);
+    SEPPIA_CHECK(!packed || (impl_->features.has_avx2 && impl_->features.has_f16c &&
+                             impl_->features.has_fma), "packed MoE requires AVX2/F16C/FMA");
     SEPPIA_CHECK(kernels::is_supported_moe_act_layout(host_expert.gate_up, shape.act),
                  "ExpertPool::run_layer: unsupported gate_up/act combination");
 
@@ -1394,7 +1403,7 @@ void ExpertPool::run_layer(const kernels::Expert& host_expert, const kernels::Mo
     }
     if (n_missed == 0) return;
 
-    const CpuMoeIsa isa = impl_->resolve_isa(rows);
+    const CpuMoeIsa isa = packed ? CpuMoeIsa::avx2 : impl_->resolve_isa(rows);
     const bool is_bf16_path = (isa == CpuMoeIsa::avx512_bf16 || isa == CpuMoeIsa::scalar);
     if (is_bf16_path) {
         for (int r = 0; r < rows; ++r) {

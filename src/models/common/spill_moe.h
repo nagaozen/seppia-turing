@@ -19,6 +19,10 @@ namespace seppia::cuda {
 class VmmReservoir;
 }
 
+namespace seppia::kernels::moe::cache {
+struct Table;
+}
+
 namespace seppia::models {
 
 struct PrefillSpanPlan {
@@ -197,6 +201,8 @@ struct SpillMoeLayerDesc {
     kernels::Expert host_experts{};
     kernels::MoeShape shape{};
     bool is_host_unpinned = false;
+    const std::byte* mapped_w13 = nullptr;
+    const std::byte* mapped_w2 = nullptr;
 };
 
 struct SpillMoeConfig {
@@ -208,6 +214,7 @@ struct SpillMoeConfig {
     LruPolicyConfig policy{};
     std::vector<SpillMoeLayerDesc> layers;
     std::vector<std::shared_ptr<const void>> host_owners;
+    bool selective_prefill = false;
 };
 
 class SpillMoe {
@@ -250,6 +257,7 @@ class SpillMoe {
                                             cuda::VmmReservoir* reservoir = nullptr);
 
     kernels::Expert layer_gpu_view(int layer_index) const noexcept;
+    const kernels::moe::cache::Table* prefill_cache(int layer_index) const noexcept;
     void begin_window(Stream compute_stream);
     void record_layer_ring(int layer_index, int rows, const int32_t* ids_dev,
                            int32_t* remapped_ids_dev, const uint16_t* x_bf16_dev,

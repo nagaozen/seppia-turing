@@ -143,6 +143,8 @@ struct ModelFootprint {
     bool supports_cpu_miss_compute = false;
     bool supports_kv_grow = true;
     int max_position_embeddings = 0;
+    // Experimental packed GGUF spill requires an explicit hybrid request.
+    bool packed_cpu_miss_opt_in = false;
 };
 
 struct PlanRequest {

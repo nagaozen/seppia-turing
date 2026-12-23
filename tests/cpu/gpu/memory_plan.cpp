@@ -1414,6 +1414,25 @@ void test_wave2c_hybrid_spill_mode_and_weighted_slots() {
         req.max_decode_m = 8;
         req.spill_mode = SpillMode::auto_pick;
 
+        {
+            auto packed = fp;
+            packed.packed_cpu_miss_opt_in = true;
+            auto turing = disc_dev;
+            turing[0].facts.cc_major = 7;
+            turing[0].facts.cc_minor = 5;
+            auto r = req;
+            r.kv_format = kv::Format::int8;
+            const auto automatic = gpu::plan_memory(turing, host, packed, r);
+            SEPPIA_TEST_CHECK(automatic.is_feasible);
+            SEPPIA_TEST_EQ(automatic.resolved_spill_mode, SpillMode::gpu);
+            r.spill_mode = SpillMode::hybrid;
+            const auto explicit_plan = gpu::plan_memory(turing, host, packed, r);
+            SEPPIA_TEST_CHECK(explicit_plan.is_feasible);
+            SEPPIA_TEST_EQ(explicit_plan.resolved_spill_mode, SpillMode::hybrid);
+            turing[0].facts.cc_major = 8;
+            turing[0].facts.cc_minor = 6;
+            SEPPIA_TEST_CHECK(!gpu::plan_memory(turing, host, packed, r).is_feasible);
+        }
         const auto p_hyb = gpu::plan_memory(disc_dev, host, fp, req);
         assert_plan_conservation(p_hyb, disc_dev, fp);
         SEPPIA_TEST_CHECK(p_hyb.has_spilled_experts);
