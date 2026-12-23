@@ -43,7 +43,7 @@ struct Matrix {
     std::vector<uint8_t> bytes;
     std::vector<float> decoded;
     Matrix(F fmt, int rows, int cols) {
-        const int stride = fmt == F::q5_k ? 176 : 210;
+        const int stride = fmt == F::q5_k ? 176 : fmt == F::q6_k ? 210 : 8 * 34;
         const int blocks = rows * cols / 256;
         bytes.resize(blocks * stride);
         decoded.resize(rows * cols);
@@ -55,7 +55,18 @@ struct Matrix {
         for (int i = 0; i < blocks; ++i) {
             auto* p = bytes.data() + i * stride;
             auto* y = decoded.data() + i * 256;
-            if (fmt == F::q5_k) {
+            if (fmt == F::q8_0) {
+                // Eight packed 34-byte blocks. Alternate signs and scales across
+                // aligned and 2-byte-offset blocks, including negative codes.
+                for (int b = 0; b < 8; ++b) {
+                    auto* block = p + 34*b;
+                    block[0] = 0;
+                    block[1] = static_cast<uint8_t>(0x10 + 4*(b % 3) + (b % 2)*128);
+                    const float d = (b % 2 ? -1.f : 1.f) * (1 << (b % 3)) / 2048.f;
+                    for (int j = 0; j < 32; ++j)
+                        y[32*b + j] = d * std::bit_cast<int8_t>(block[2 + j]);
+                }
+            } else if (fmt == F::q5_k) {
                 p[0] = p[2] = 0;
                 p[1] = 4;
                 p[3] = 20;
@@ -159,7 +170,8 @@ void check(m::LaunchPolicy policy, F fmt, bool up, G layout, int tr, bool soft) 
     }
     const double rel = std::sqrt(error / norm);
     if (!(rel < .004)) throw std::runtime_error("SM75 K-quant relative L2 error");
-    std::printf("PASS %s %s tile=%d rows=%d relative L2=%g\n", fmt == F::q5_k ? "Q5_K" : "Q6_K",
+    std::printf("PASS %s %s tile=%d rows=%d relative L2=%g\n",
+                fmt == F::q5_k ? "Q5_K" : fmt == F::q6_k ? "Q6_K" : "Q8_0",
                 up ? (layout == G::split ? "split" : "interleaved") : "down", tr, rows, rel);
 }
 
@@ -176,6 +188,8 @@ int main() try {
     const m::Shape qwen{H, I, 256, 8, false};
     auto limited = p;
     limited.smem_block_optin_bytes = 24576;  // Does not cover the tile header.
+    auto small_q8 = p;
+    small_q8.smem_block_optin_bytes = 28672;
     auto older = p;
     older.cc = 70;
     auto ampere = p;
@@ -183,10 +197,11 @@ int main() try {
     if (m::wgemm_q8_supported(F::q4_k, G::split, true, p, qwen) ||
         m::wgemm_q8_supported(F::q6_k, G::nongated, true, p, qwen) ||
         m::wgemm_q8_supported(F::q5_k, G::split, true, limited, qwen) ||
+        m::wgemm_q8_supported(F::q8_0, G::split, true, small_q8, qwen) ||
         m::wgemm_q8_supported(F::q6_k, G::split, true, older, qwen) ||
         !m::wgemm_q8_supported(F::q5_k, G::split, true, ampere, qwen))
         throw std::runtime_error("Unexpected K-quant dispatch boundary");
-    for (F fmt : {F::q5_k, F::q6_k}) {
+    for (F fmt : {F::q5_k, F::q6_k, F::q8_0}) {
         check(p, fmt, true, G::split, 32, false);
         check(p, fmt, true, G::interleaved, 128, true);
         check(p, fmt, false, G::interleaved, 32, false);

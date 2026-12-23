@@ -30,17 +30,26 @@ if (mode === '--bench-native') {
           env: { ...process.env, SEPPIA_SM75_AUDIT_MOE: '1' } });
     if (child.error) fail(child.error.message);
     const log = child.stdout + '\n' + child.stderr;
-    const records = [...log.matchAll(/\[sm75-moe\] (gate_up|down) (q5_k|q6_k) (\d+)/g)];
-    console.log(log.replace(/\[sm75-moe\] (gate_up|down) (q5_k|q6_k) \d+\r?\n/g, '').trim());
+    const records = [...log.matchAll(/\[sm75-moe\] (gate_up|down) (q5_k|q6_k|q8_0) (\d+)/g)];
+    console.log(log.replace(/\[sm75-moe\] (gate_up|down) (q5_k|q6_k|q8_0) \d+\r?\n/g, '').trim());
     if (child.status !== 0) fail('Benchmark failed. Inspect the run directory above.');
-    if (log.includes('moe_prefill_bf16_fallback')) fail('BF16 MoE prefill fallback detected.');
     // Exclude the 47-token warmup. Each measured prompt fits one 256-token chunk.
     const measured = records.filter(r => r[3] === '228');
     for (const side of ['gate_up', 'down']) {
         const rows = measured.filter(r => r[1] === side);
         const q5 = rows.filter(r => r[2] === 'q5_k').length;
-        console.log(side, 'Q5_K', q5, 'Q6_K', rows.length - q5);
-        if (rows.length !== 3 * 40) fail('Expected 120 native ' + side + ' projections. Check model and build.');
+        const q6 = rows.filter(r => r[2] === 'q6_k').length;
+        console.log(side, 'Q5_K', q5, 'Q6_K', q6, 'Q8_0', rows.length - q5 - q6);
+    }
+    if (log.includes('moe_prefill_bf16_fallback')) fail('BF16 MoE prefill fallback detected.');
+    const mixed = Number(/transcoded (\d+) mixed gate\/up MoE/.exec(log)?.[1] ?? 0);
+    if (measured.length !== 240) fail('Expected 240 native projections. Check model and build.');
+    for (let i = 0; i < 3; ++i) {
+        const pass = measured.slice(i * 80, (i + 1) * 80);
+        if (pass.filter(r => r[1] === 'gate_up').length !== 40)
+            fail('Expected 40 gate/up and 40 down projections per pass.');
+        const packed = pass.filter(r => r[1] === 'gate_up' && r[2] === 'q8_0').length;
+        if (packed < mixed) fail('Missing native Q8_0 coverage for mixed gate/up layers.');
     }
     if (!['q5_k', 'q6_k'].every(fmt => measured.some(r => r[2] === fmt)))
         fail('Expected the mixed Q5_K/Q6_K checkpoint.');

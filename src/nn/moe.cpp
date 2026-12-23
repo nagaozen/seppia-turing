@@ -235,14 +235,16 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
                 fn(ex, q_codes.data, q_ds.data, tokens, rw, out_bf16, policy, c.stream);
             });
             if (!c.is_measuring() && policy.cc == 75 &&
-                (fmt == weights::ExpertFormat::q5_k || fmt == weights::ExpertFormat::q6_k)) {
+                (fmt == weights::ExpertFormat::q5_k || fmt == weights::ExpertFormat::q6_k ||
+                 fmt == weights::ExpertFormat::q8_0)) {
                 perf::state().moe_mma.hit(true);
                 // One record per logical projection, including any staged cache misses.
                 static const bool audit = std::getenv("SEPPIA_SM75_AUDIT_MOE") != nullptr;
                 if (audit) {
                     std::fprintf(stderr, "[sm75-moe] %s %s %d\n",
                                  is_gate_up ? "gate_up" : "down",
-                                 fmt == weights::ExpertFormat::q5_k ? "q5_k" : "q6_k", tokens);
+                                 fmt == weights::ExpertFormat::q5_k ? "q5_k" :
+                                 fmt == weights::ExpertFormat::q6_k ? "q6_k" : "q8_0", tokens);
                 }
             }
             return;
