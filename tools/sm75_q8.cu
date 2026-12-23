@@ -1,4 +1,9 @@
+#ifdef SEPPIA_PROBE_DISPATCH
+#include "kernels/dense/dense.h"
+#include <cuda_runtime.h>
+#else
 #include "kernels/dense/q8_tc_device.cuh"
+#endif
 
 #include <array>
 #include <bit>
@@ -75,6 +80,32 @@ bool run(int m, int n, int k, int ld) {
     scale.upload(scales);
     data.upload(w);
     y.upload(out);
+#ifdef SEPPIA_PROBE_DISPATCH
+    cudaDeviceProp prop{};
+    Q8_CHECK(cudaGetDeviceProperties(&prop, 0));
+    seppia::gpu::Facts facts{};
+    facts.cc_major = prop.major;
+    facts.cc_minor = prop.minor;
+    seppia::weights::Dense wdesc{};
+    wdesc.data = data.p;
+    wdesc.scales = split ? scale.p : nullptr;
+    wdesc.format = seppia::weights::DenseFormat::q8_0;
+    wdesc.rows = n;
+    wdesc.cols = k;
+    auto older = facts;
+    older.cc_major = 7;
+    older.cc_minor = 0;
+    auto invalid = wdesc;
+    invalid.cols -= 1;
+    if (!supports_q8_tc_gemm_shape(wdesc, facts) ||
+        supports_q8_tc_gemm_shape(wdesc, older) || supports_q8_tc_gemm_shape(invalid, facts) ||
+        supports_q8_tc_gemm(wdesc, m, facts) != (m > k_small_gemm_max_m)) {
+        std::fprintf(stderr, "Unexpected Q8 eligibility for m=%d n=%d k=%d\n", m, n, k);
+        return false;
+    }
+    quantize_act_q8_tc(input.p, m, k, quant.p, dx.p, nullptr);
+    q8_tc_gemm(Q8TcGemm{quant.p, dx.p, &wdesc, y.p, ld, m}, facts, nullptr);
+#else
     quantize_act_q8_tc_kernel<<<(m * blocks + 63) / 64, 256>>>(input.p, m * blocks, quant.p, dx.p);
     Q8_CHECK(cudaGetLastError());
     const int grid = ((m + 127) / 128) * ((n + 63) / 64);
@@ -82,6 +113,7 @@ bool run(int m, int n, int k, int ld) {
         reinterpret_cast<const uint8_t*>(quant.p), dx.p, data.p, split ? scale.p : nullptr,
         y.p, ld, m, n, k);
     Q8_CHECK(cudaGetLastError());
+#endif
     Q8_CHECK(cudaMemcpy(out.data(), y.p, out.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
 
     for (int r = 0; r < m; ++r) {
@@ -117,5 +149,9 @@ int main() {
         const auto [m, n, k, ld] = shape;
         if (!run<true>(m, n, k, ld) || !run<false>(m, n, k, ld)) return 2;
     }
+#ifdef SEPPIA_PROBE_DISPATCH
+    std::puts("PASS: 6 Q8 wrapper cases and eligibility checks");
+#else
     std::puts("PASS: 6 Q8 GEMM cases");
+#endif
 }
