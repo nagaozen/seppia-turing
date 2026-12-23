@@ -7,23 +7,39 @@ import { fileURLToPath } from 'node:url';
 const dir = fileURLToPath(new URL('../build/sm75/', import.meta.url));
 const exe = join(dir, process.platform === 'win32' ? 'seppia.exe' : 'seppia');
 const [model, mode, ...extra] = process.argv.slice(2);
+const replay = mode === '--replay-bf16' || mode === '--replay-int8';
 function fail(message) {
     console.error(message);
     process.exit(1);
 }
-if (!model || (mode && !['--plan-only', '--bench', '--bench-bf16'].includes(mode)) || extra.length) {
-    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench|--bench-bf16]');
+if (!model || (mode && !['--plan-only', '--bench', '--bench-bf16', '--diagnose', '--replay-int8', '--replay-bf16'].includes(mode)) || extra.length !== (replay ? 1 : 0)) {
+    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench|--bench-bf16|--diagnose]');
 }
 const path = resolve(model.trim().replace(/^"(.*)"$/, '$1'));
 if (!existsSync(exe)) fail('Build the CLI first with node tools/build_sm75.mjs');
 if (!model.trim() || !existsSync(path)) fail('Checkpoint not found: ' + path);
 if (/\.basalt$/i.test(path)) fail('Use the original GGUF or Safetensors directory.');
 mkdirSync(dir, { recursive: true });
-const out = mkdtempSync(join(dir, 'qwen4-'));
+const out = replay ? join(extra[0], mode.slice(9)) : mkdtempSync(join(dir, 'qwen4-'));
+if (replay) mkdirSync(out);
 console.log('Run directory:', out);
+if (mode === '--diagnose') {
+    const results = {};
+    for (const kv of ['bf16', 'int8']) {
+        console.log('Starting fresh server test for KV', kv);
+        const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), path,
+            '--replay-' + kv, out], { stdio: 'inherit' });
+        const summary = join(out, kv, 'summary.json');
+        results[kv] = existsSync(summary) ? JSON.parse(readFileSync(summary, 'utf8')) :
+            { passed: false, error: child.error?.message || 'Incomplete run, exit ' + child.status };
+    }
+    writeFileSync(join(out, 'diagnosis.json'), JSON.stringify(results, null, 2));
+    console.log('Diagnosis:', JSON.stringify(results));
+    process.exit(Object.values(results).every(r => r.passed) ? 0 : 2);
+}
 const flags = [path, '--ctx', '2048', '--prefill-chunk', '128', '--max-batch', '1',
     '--vram-budget', 'auto', '--moe-host-budget', 'auto', '--spill-mode', 'auto',
-    '--embed-host', 'on', '--quant', mode === '--bench-bf16' ? 'kv=bf16' : 'kv=int8', '--kv-host-budget', 'off',
+    '--embed-host', 'on', '--quant', mode?.endsWith('-bf16') ? 'kv=bf16' : 'kv=int8', '--kv-host-budget', 'off',
     '--kv-disk', 'off', '--drafter', 'none', '--no-vision', '--no-cuda-graphs'];
 writeFileSync(join(out, 'flags.json'), JSON.stringify(flags, null, 2));
 
@@ -62,9 +78,13 @@ for (const card of memory.cards) {
 }
 if (mode === '--plan-only') process.exit(0);
 
-if (mode === '--bench' || mode === '--bench-bf16') {
+if (replay || mode === '--bench' || mode === '--bench-bf16') {
     const { runLocal } = await import('./bench_sm75.mjs');
-    await runLocal(exe, flags, out);
+    const summary = await runLocal(exe, flags, out, replay);
+    if (replay) {
+        writeFileSync(join(out, 'summary.json'), JSON.stringify(summary, null, 2));
+        process.exit(summary.passed ? 0 : 2);
+    }
     process.exit(0);
 }
 

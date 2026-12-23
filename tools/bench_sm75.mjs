@@ -27,11 +27,19 @@ function check(row, target) {
     return 'pass';
 }
 
-async function benchmark(base, model, out, key) {
+function prefixLength(a, b) {
+    let n = 0;
+    while (n < a.length && a[n] === b[n]) n++;
+    return n;
+}
+
+async function benchmark(base, model, out, key, replay = false) {
     const headers = { 'Content-Type': 'application/json' };
     if (key) headers.Authorization = 'Bearer ' + key;
     const rows = [];
-    for (const [i, prompt] of prompts.entries()) {
+    const order = replay ? [2, 1, 2, 3] : [0, 1, 2, 3];
+    for (const i of order) {
+        const prompt = prompts[i];
         const request = { model, messages: [{ role: 'user', content: prompt }],
             reasoning_effort: 'none', temperature: 0, max_tokens: i ? 128 : 16, stream: true,
             stream_options: { include_usage: true } };
@@ -71,13 +79,36 @@ async function benchmark(base, model, out, key) {
             firstTextMs: first - start, totalRate: tokens > 0 ? tokens / elapsed : null };
         row.expected = targets[i];
         row.check = i ? check(row, targets[i]) : 'warmup';
+        const answer = normalize(text);
+        const matched = prefixLength(answer, targets[i]);
+        row.promptIndex = i;
+        row.matchChars = matched;
+        row.mismatch = matched === answer.length ? null : {
+            offset: matched, expected: targets[i].slice(matched, matched + 40),
+            actual: answer.slice(matched, matched + 40)
+        };
         rows.push(row);
-        writeFileSync(join(out, 'benchmark.json'), JSON.stringify({ suite: "copy-v2", base, model, rows }, null, 2));
-        console.log(i ? 'Run ' + i : 'Warmup', 'prompt', usage?.prompt_tokens ?? '?',
+        writeFileSync(join(out, 'benchmark.json'), JSON.stringify({ suite: replay ? 'replay-v1' : 'copy-v2', base, model, rows }, null, 2));
+        console.log(replay ? 'Step ' + rows.length + ' passage ' + ' ABC'[i] : i ? 'Run ' + i : 'Warmup', 'prompt', usage?.prompt_tokens ?? '?',
             'generated', tokens ?? '?', 'first text', Math.round(row.firstTextMs), 'ms',
             'total', elapsed.toFixed(2), 's', row.totalRate?.toFixed(2) ?? '?', 'end-to-end tok/s',
             'finish', finish ?? '?', row.check);
+        if (row.mismatch && i) console.warn('First difference:', JSON.stringify(row.mismatch));
         if (i && row.check !== 'pass') console.warn('Sample:', JSON.stringify((text || reasoning).slice(0, 160)));
+    }
+    if (replay) {
+        const first = normalize(rows[0].text);
+        const repeat = normalize(rows[2].text);
+        const identical = first === repeat;
+        const summary = {
+            checks: rows.map(r => r.check),
+            matchedChars: rows.map(r => r.matchChars),
+            cachedTokens: rows.map(r => r.usage?.prompt_tokens_details?.cached_tokens ?? null),
+            sameB: identical, sharedBChars: prefixLength(first, repeat),
+            passed: identical && rows.every(r => r.check === 'pass')
+        };
+        console.log('Replay:', JSON.stringify(summary));
+        return summary;
     }
     const measured = rows.slice(1);
     const median = name => measured.map(r => r[name]).sort((a,b) => a-b)[1];
@@ -90,7 +121,7 @@ async function benchmark(base, model, out, key) {
     console.log('Last output sample:', (measured.at(-1).text || measured.at(-1).reasoning).slice(0, 120));
 }
 
-export async function runLocal(exe, flags, out) {
+export async function runLocal(exe, flags, out, replay = false) {
     const model = 'sm75-' + randomUUID();
     const base = 'http://127.0.0.1:18075/v1';
     const key = process.env.SEPPIA_API_KEY;
@@ -108,7 +139,7 @@ export async function runLocal(exe, flags, out) {
             }).catch(() => null);
             if (res?.ok) {
                 if (!(await res.json()).data?.some(m => m.id === model)) throw Error('Port 18075 in use');
-                return await benchmark(base, model, out, key);
+                return await benchmark(base, model, out, key, replay);
             }
             if (res && res.status !== 503) throw Error('Model discovery HTTP ' + res.status);
             await sleep(1000);
