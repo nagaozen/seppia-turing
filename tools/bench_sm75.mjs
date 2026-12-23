@@ -160,6 +160,9 @@ async function benchmark(base, model, out, key, replay = false) {
     const measured = rows.slice(1);
     const median = name => measured.map(r => r[name]).sort((a,b) => a-b)[1];
     if (measured.every(r => r.check === 'pass')) {
+        const seconds = measured.reduce((sum, r) => sum + r.elapsed, 0);
+        const tokens = measured.reduce((sum, r) => sum + r.usage.completion_tokens, 0);
+        console.log('Pooled end-to-end:', (tokens / seconds).toFixed(2), 'tok/s over', tokens, 'tokens in', seconds.toFixed(2), 's');
         console.log('Median first text:', Math.round(median('firstTextMs')), 'ms');
         console.log('Median end-to-end:', median('totalRate').toFixed(2), 'tok/s');
     } else {

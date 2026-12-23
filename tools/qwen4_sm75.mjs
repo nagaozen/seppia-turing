@@ -14,8 +14,8 @@ function fail(message) {
     console.error(message);
     process.exit(1);
 }
-if (!model || (mode && !childRun && !['--plan-only', '--bench', '--bench-bf16', '--diagnose', '--isolate', '--boundary'].includes(mode)) || extra.length !== (childRun ? 1 : 0)) {
-    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench|--bench-bf16|--diagnose|--isolate|--boundary]');
+if (!model || (mode && !childRun && !['--plan-only', '--bench', '--bench-256', '--bench-bf16', '--diagnose', '--isolate', '--boundary'].includes(mode)) || extra.length !== (childRun ? 1 : 0)) {
+    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench|--bench-256|--bench-bf16|--diagnose|--isolate|--boundary]');
 }
 const path = resolve(model.trim().replace(/^"(.*)"$/, '$1'));
 if (!existsSync(exe)) fail('Build the CLI first with node tools/build_sm75.mjs');
@@ -40,7 +40,7 @@ if (mode === '--diagnose' || mode === '--isolate') {
     console.log(isolate ? 'Isolation:' : 'Diagnosis:', JSON.stringify(results));
     process.exit(Object.values(results).every(r => r.passed) ? 0 : 2);
 }
-const flags = [path, '--ctx', '2048', '--prefill-chunk', chunk || '128', '--max-batch', '1',
+const flags = [path, '--ctx', '2048', '--prefill-chunk', chunk || (mode === '--bench-256' ? '256' : '128'), '--max-batch', '1',
     '--vram-budget', 'auto', '--moe-host-budget', 'auto', '--spill-mode', 'auto',
     '--embed-host', 'on', '--quant', mode?.endsWith('-bf16') ? 'kv=bf16' : 'kv=int8', '--kv-host-budget', 'off',
     '--kv-disk', 'off', '--drafter', 'none', '--no-vision', '--no-cuda-graphs'];
@@ -87,7 +87,7 @@ if (mode === '--boundary') {
     process.exit(0);
 }
 
-if (childRun || mode === '--bench' || mode === '--bench-bf16') {
+if (childRun || mode === '--bench-256' || mode === '--bench' || mode === '--bench-bf16') {
     const { runLocal } = await import('./bench_sm75.mjs');
     const summary = await runLocal(exe, flags, out, chunk ? 'prefix' : replay);
     if (childRun) {
