@@ -13,6 +13,7 @@
 #include "core/perf.h"
 #include "core/stream.h"
 #include "core/vmm.h"
+#include "kernels/moe/cache.h"
 #include "kernels/moe/spill_ring.h"
 
 #include <cuda_runtime.h>
@@ -245,6 +246,7 @@ double probe_pool_cpu_gflops(ExpertPool& pool, const SpillMoeLayerDesc& desc,
 struct SpillMoe::Impl {
     struct LayerRuntime {
         SpillMoeLayerDesc desc{};
+        kernels::moe::cache::Table prefill_view{};
         int max_slots = 0;
         int floor_slots = 0;
         int live_slots = 0;
@@ -265,6 +267,8 @@ struct SpillMoe::Impl {
 
     struct PrefillState {
         bool active = false;
+        uint64_t cpu_before = 0;
+        int prompt_tokens = 0;
         bool is_vmm_stage = false;
         Stream stream = nullptr;
         std::array<cuda::DeviceBuffer, 2> w13_buf;
@@ -356,6 +360,7 @@ struct SpillMoe::Impl {
     Stream bound_compute_stream = nullptr;
 
     cuda::DeviceBuffer d_tab_all;
+    cuda::DeviceBuffer prefill_metadata;
     cuda::DeviceBuffer d_log_all;
     cuda::DeviceBuffer d_seq;
     cuda::DeviceBuffer d_merge_state;
@@ -829,6 +834,11 @@ struct SpillMoe::Impl {
             cuda::sync_setup(prefill.stream);
             cuda::sync_setup(copy_stream.get());
 
+            if (cfg.selective_prefill && std::getenv("SEPPIA_SM75_AUDIT_SPILL")) {
+                const auto delta = stat_cpu_misses.load(std::memory_order_relaxed) - prefill.cpu_before;
+                std::fprintf(stderr, "[sm75-selective] prompt=%d layers=%zu cpu_delta=%llu\n",
+                             prefill.prompt_tokens, layers.size(), static_cast<unsigned long long>(delta));
+            }
             bool has_pe128 = false;
             for (int tok : prefill.pe128_tokens) {
                 if (tok > 0) {
@@ -991,6 +1001,7 @@ kernels::PrefillMissStage SpillMoe::PrefillGuard::stage_layer(int layer_index,
     cuda::DeviceGuard dev_guard(impl.cfg.device_id);
     impl.prefill.stream = compute_stream;
 
+    SEPPIA_CHECK(!impl.cfg.selective_prefill, "selective prefill does not use stage banks");
     const int bank = layer_index & 1;
     const int other = bank ^ 1;
     const int next_other_layer = layer_index + 1;
@@ -1027,7 +1038,7 @@ kernels::PrefillMissStage SpillMoe::PrefillGuard::stage_layer(int layer_index,
 void SpillMoe::PrefillGuard::prefetch_pass_start(Stream compute_stream) {
     if (!is_staged_ || owner_ == nullptr || owner_->impl_ == nullptr) return;
     auto& impl = *owner_->impl_;
-    if (impl.layers.empty()) return;
+    if (impl.layers.empty() || impl.cfg.selective_prefill) return;
     cuda::DeviceGuard dev_guard(impl.cfg.device_id);
     impl.prefill.stream = compute_stream;
 
@@ -1224,6 +1235,32 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
     const std::size_t tab_bytes = impl.total_tab_elems * sizeof(int32_t);
     const std::size_t log_bytes = impl.total_log_elems * sizeof(int32_t);
     impl.d_tab_all = cuda::DeviceBuffer(tab_bytes);
+    if (cfg.selective_prefill) {
+        namespace cache = kernels::moe::cache;
+        std::size_t bytes = 0;
+        for (const auto& lr : impl.layers)
+            bytes += cache::bytes(lr.desc.shape.experts, lr.max_slots);
+        impl.prefill_metadata = cuda::DeviceBuffer(bytes);
+        auto* base = static_cast<std::byte*>(impl.prefill_metadata.data());
+        for (auto& lr : impl.layers) {
+            const auto& d = lr.desc;
+            SEPPIA_CHECK(d.mapped_w13 && d.mapped_w2 && !d.is_host_unpinned,
+                         "selective prefill requires mapped expert planes");
+            auto& t = lr.prefill_view;
+            t = cache::bind(base, d.shape.experts, lr.max_slots);
+            base += cache::bytes(d.shape.experts, lr.max_slots);
+            // Seed only the private control/stat buffers. Attach the live LRU
+            // map and weight planes afterwards so prefill never reseeds them.
+            cache::seed(t, setup_stream);
+            t.expert_slot = static_cast<int32_t*>(impl.d_tab_all.data()) + lr.tab_offset;
+            t.min_occupied_slots = 0;  // VMM lending can empty slots.
+            t.planes[0] = {d.mapped_w13, static_cast<std::byte*>(lr.w13_heap.base()),
+                           d.w13_stride_bytes};
+            t.planes[1] = {d.mapped_w2, static_cast<std::byte*>(lr.w2_heap.base()),
+                           d.w2_stride_bytes};
+            t.plane_count = 2;
+        }
+    }
     impl.d_log_all = cuda::DeviceBuffer(log_bytes);
     impl.d_seq = cuda::DeviceBuffer(sizeof(uint32_t));
     impl.d_merge_state = cuda::DeviceBuffer(sizeof(uint32_t));
@@ -1324,7 +1361,7 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
             max_va_w2_bytes,
             static_cast<std::size_t>(lr.desc.shape.experts) * lr.desc.w2_stride_bytes);
     }
-    if (use_vmm && max_va_w13_bytes > 0 && max_va_w2_bytes > 0) {
+    if (!cfg.selective_prefill && use_vmm && max_va_w13_bytes > 0 && max_va_w2_bytes > 0) {
         impl.prefill.stage_reservoir.set_max_bytes(std::numeric_limits<std::size_t>::max());
         std::size_t max_chunk = 0;
         for (const Impl::LayerRuntime& lr : impl.layers) {
@@ -1367,6 +1404,12 @@ kernels::Expert SpillMoe::layer_gpu_view(int layer_index) const noexcept {
     view.w13 = lr.w13_heap.base();
     view.w2 = lr.w2_heap.base();
     return view;
+}
+
+const kernels::moe::cache::Table* SpillMoe::prefill_cache(int layer_index) const noexcept {
+    if (!impl_ || !impl_->cfg.selective_prefill || layer_index < 0 ||
+        static_cast<std::size_t>(layer_index) >= impl_->layers.size()) return nullptr;
+    return &impl_->layers[static_cast<std::size_t>(layer_index)].prefill_view;
 }
 
 void SpillMoe::begin_window(Stream compute_stream) {
@@ -1566,7 +1609,9 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
                                                std::size_t per_token_state_bytes) {
     SEPPIA_CHECK(impl_ != nullptr, "SpillMoe::begin_prefill: null instance");
     Impl& impl = *impl_;
-    if (prompt_tokens <= impl.crossover_tokens || impl.prefill.active) {
+    if (impl.cfg.selective_prefill) {
+        SEPPIA_CHECK(!impl.prefill.active, "overlapping selective prefill");
+    } else if (prompt_tokens <= impl.crossover_tokens || impl.prefill.active) {
         return PrefillGuard(this, compute_stream, false);
     }
 
@@ -1590,6 +1635,22 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
             lr.promo_in_flight = false;
         }
         Impl::clear_layer_claims(lr);
+    }
+
+    if (impl.cfg.selective_prefill) {
+        // GPU-only prefill shares the decode cache read-only. Keep the last
+        // 128 routes for the existing decode warmup, without full-layer banks.
+        auto& p = impl.prefill;
+        p.pe128_dev = cuda::DeviceBuffer(p.pe128_total_elems * sizeof(int32_t));
+        p.pe128_tokens.assign(impl.layers.size(), 0);
+        p.pe128_cursor.assign(impl.layers.size(), 0);
+        p.stream = compute_stream;
+        p.active = true;
+        PrefillGuard guard(this, compute_stream, true);
+        impl.upload_slot_tables_async(compute_stream);
+        p.cpu_before = impl.stat_cpu_misses.load(std::memory_order_relaxed);
+        p.prompt_tokens = prompt_tokens;
+        return guard;
     }
 
     auto [max_w13_stage, max_w2_stage] = impl.compute_stage_plane_bytes();
