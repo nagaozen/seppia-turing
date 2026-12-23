@@ -14,8 +14,8 @@ function fail(message) {
     console.error(message);
     process.exit(1);
 }
-if (!model || (mode && !childRun && !['--plan-only', '--bench-spill', '--serve-hybrid', '--bench', '--bench-256', '--bench-no-cache', '--bench-native', '--serve-no-cache', '--bench-bf16', '--diagnose', '--isolate', '--boundary'].includes(mode)) || extra.length !== (childRun ? 1 : 0)) {
-    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench-spill|--serve-hybrid|--bench|--bench-256|--bench-no-cache|--bench-native|--serve-no-cache|--bench-bf16|--diagnose|--isolate|--boundary]');
+if (!model || (mode && !childRun && !['--plan-only', '--bench-spill', '--bench-split', '--serve-split', '--serve-hybrid', '--bench', '--bench-256', '--bench-no-cache', '--bench-native', '--serve-no-cache', '--bench-bf16', '--diagnose', '--isolate', '--boundary'].includes(mode)) || extra.length !== (childRun ? 1 : 0)) {
+    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench-spill|--bench-split|--serve-split|--serve-hybrid|--bench|--bench-256|--bench-no-cache|--bench-native|--serve-no-cache|--bench-bf16|--diagnose|--isolate|--boundary]');
 }
 const path = resolve(model.trim().replace(/^"(.*)"$/, '$1'));
 if (!existsSync(exe)) fail('Build the CLI first with node tools/build_sm75.mjs');
@@ -59,9 +59,9 @@ if (mode === '--bench-native') {
 const out = childRun ? join(extra[0], chunk || mode.slice(9)) : mkdtempSync(join(dir, 'qwen4-'));
 if (childRun) mkdirSync(out);
 console.log('Run directory:', out);
-if (mode === '--bench-spill') {
+if (mode === '--bench-spill' || mode === '--bench-split') {
     const { compare } = await import('./bench_spill.mjs');
-    compare(fileURLToPath(import.meta.url), path, out);
+    compare(fileURLToPath(import.meta.url), path, out, mode === '--bench-split');
     process.exit(0);
 }
 if (mode === '--diagnose' || mode === '--isolate') {
@@ -79,9 +79,11 @@ if (mode === '--diagnose' || mode === '--isolate') {
     console.log(isolate ? 'Isolation:' : 'Diagnosis:', JSON.stringify(results));
     process.exit(Object.values(results).every(r => r.passed) ? 0 : 2);
 }
-const serve = mode === '--serve-no-cache' || mode === '--serve-hybrid';
+const split = mode === '--serve-split';
+const serve = mode === '--serve-no-cache' || mode === '--serve-hybrid' || split;
+if (serve) process.env.SEPPIA_SM75_GPU_PREFILL = split ? '1' : '0';
 const noCache = mode === '--bench-no-cache' || serve;
-const spill = mode === '--serve-hybrid' ? 'hybrid' :
+const spill = split || mode === '--serve-hybrid' ? 'hybrid' :
     mode === '--bench-no-cache' ? (process.env.SEPPIA_SM75_BENCH_SPILL ?? 'gpu') : 'auto';
 const flags = [path, '--ctx', '2048', '--prefill-chunk', chunk || (mode === '--bench-256' || noCache ? '256' : '128'), '--max-batch', '1',
     '--vram-budget', 'auto', '--moe-host-budget', 'auto', '--spill-mode', spill,
@@ -125,6 +127,7 @@ for (const card of memory.cards) {
 }
 if (mode === '--plan-only') process.exit(0);
 
+if (split && memory.resolved_spill_mode !== 'hybrid') fail('Split serving requires hybrid spill.');
 if (serve) {
     const server = spawnSync(exe, ['serve', ...flags, '--host', '127.0.0.1', '--port', '18075',
         '--model-id', 'qwen4-sm75'], { stdio: 'inherit' });

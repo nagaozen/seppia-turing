@@ -10,7 +10,8 @@ export function measure(dir, mode, log) {
     const plan = read(dir, 'plan.json');
     const { suite, rows } = read(dir, 'benchmark.json');
     const runs = rows.slice(1);
-    if (plan.resolved_spill_mode !== mode || plan.fitted_ctx_tokens !== 2048 ||
+    const expected = mode === 'split' ? 'hybrid' : mode;
+    if (plan.resolved_spill_mode !== expected || plan.fitted_ctx_tokens !== 2048 ||
         plan.resolved_kv_format !== 'int8' || /spill_mode_gpu_fallback|moe_prefill_bf16_fallback/.test(log))
         throw Error('Unexpected plan or runtime fallback in ' + dir);
     if (suite !== 'copy-v2' || runs.length !== 3 || runs.some(r => r.check !== 'pass' ||
@@ -28,14 +29,36 @@ export function measure(dir, mode, log) {
         }
         previous = +value;
     }
-    if (mode === 'hybrid' && (!log.includes('spill-moe hybrid active') || single < 3 * 126 || active < 128))
+    if (expected === 'hybrid' && (!log.includes('spill-moe hybrid active') || single < 3 * 126 || active < 128))
         throw Error('No verified hybrid CPU miss activity in ' + dir);
     if (mode === 'gpu' && (samples.length || log.includes('spill-moe hybrid active')))
         throw Error('Baseline used CPU spill');
     const projections = [...log.matchAll(/\[sm75-moe\] (gate_up|down) (q5_k|q6_k|q8_0) 228\b/g)];
-    if (mode === 'gpu' && ['gate_up','down'].some(side =>
-        projections.filter(m => m[1] === side).length !== 120))
-        throw Error('Native baseline coverage incomplete');
+    const selective = [...log.matchAll(/\[sm75-selective\] prompt=(\d+) layers=(\d+) cpu_delta=(\d+)/g)];
+    if (mode === 'split') {
+        if (selective.map(m => m[1]).join(',') !== '47,228,228,228' ||
+            selective.some(m => m[2] !== '40' || m[3] !== '0') ||
+            samples.some(m => m[1] !== '1') || log.includes('spill_prefill_decode_fallback'))
+            throw Error('GPU prefill not verified for warmup and all three requests in ' + dir);
+        const warm = [...log.matchAll(/\[sm75-moe\] (gate_up|down) (q5_k|q6_k|q8_0) 47\b/g)];
+        requireNative(warm, 'split warmup');
+        if (warm.at(-1).index > selective[0].index) throw Error('Late warmup projection');
+        // Each prefill ends before its decode windows. Exclude any pending
+        // step from the previous request by using the next prefill as a fence.
+        for (const [i, marker] of selective.entries()) {
+            if (!i) continue;  // Warmup can stop after any number of tokens.
+            requireNative(projections.filter(m => m.index > selective[i-1].index &&
+                m.index < marker.index), 'split prompt ' + i);
+            const windows = samples.filter(m => m.index > marker.index &&
+                m.index < (selective[i+1]?.index ?? log.length));
+            if (windows.length < 126 || +windows.at(-1)[2] <= +windows[0][2])
+                throw Error('Missing CPU decode activity after split prefill ' + i);
+        }
+    } else if (selective.length) throw Error('Selective prefill leaked into a baseline');
+    if (mode !== 'hybrid') {
+        if (projections.length !== 240) throw Error('Native coverage incomplete');
+        for (let i = 0; i < 3; i++) requireNative(projections.slice(i*80, i*80+80), mode);
+    }
     return {
         dir, mode, ple: plan.resolved_ple_io, cacheMiB: Math.round(plan.cards[0].expert_vram_bytes / 1048576),
         firstMs: median(runs.map(r => r.firstTextMs)),
@@ -46,14 +69,28 @@ export function measure(dir, mode, log) {
     };
 }
 
-export function compare(script, model, out) {
+function requireNative(records, name) {
+    if (records.length !== 80 || records.filter(r => r[1] === 'gate_up').length !== 40 ||
+        !['q5_k','q6_k','q8_0'].every(f => records.some(r => r[2] === f)))
+        throw Error('Native coverage incomplete for ' + name);
+}
+
+function difference(result, base) {
+    const delta = {};
+    for (const key of ['firstMs','decodeRate','medianRate','pooled'])
+        delta[key] = +(100 * (result[key]/base[key] - 1)).toFixed(2);
+    return delta;
+}
+
+export function compare(script, model, out, includeSplit = false) {
     if (process.env.SEPPIA_SM75_MOE_BF16 === '1') throw Error('Unset SEPPIA_SM75_MOE_BF16 first');
     const results = [];
-    for (const mode of ['gpu', 'hybrid']) {
+    for (const mode of includeSplit ? ['gpu', 'hybrid', 'split'] : ['gpu', 'hybrid']) {
         console.log('Running', mode, 'copy-v2 on a fresh server. Output follows after shutdown.');
         const child = spawnSync(process.execPath, [script, model, '--bench-no-cache'], {
             encoding: 'utf8', maxBuffer: 32*1024*1024,
-            env: { ...process.env, SEPPIA_SM75_BENCH_SPILL: mode,
+            env: { ...process.env, SEPPIA_SM75_BENCH_SPILL: mode === 'split' ? 'hybrid' : mode,
+                   SEPPIA_SM75_GPU_PREFILL: mode === 'split' ? '1' : '0',
                    SEPPIA_SM75_AUDIT_MOE: '1', SEPPIA_SM75_AUDIT_SPILL: '1' }
         });
         if (child.error) throw child.error;
@@ -65,14 +102,25 @@ export function compare(script, model, out) {
         if (!dir) throw Error('Missing run directory');
         results.push(measure(dir, mode, log));
     }
-    const [gpu, hybrid] = results;
-    if (gpu.ple !== hybrid.ple) throw Error('PLE modes differ. No comparison.');
-    const delta = {};
-    for (const key of ['firstMs','decodeRate','medianRate','pooled'])
-        delta[key] = +(100 * (hybrid[key]/gpu[key] - 1)).toFixed(2);
-    writeFileSync(join(out,'comparison.json'), JSON.stringify({ gpu, hybrid, deltaPercent: delta }, null, 2));
+    const [gpu, hybrid, split] = results;
+    if (results.some(r => r.ple !== gpu.ple)) throw Error('PLE modes differ. No comparison.');
+    const delta = difference(hybrid, gpu);
+    const report = { gpu, hybrid, deltaPercent: delta };
+    if (split) {
+        report.split = split;
+        report.splitVsGpuPercent = difference(split, gpu);
+        report.splitVsHybridPercent = difference(split, hybrid);
+        report.targets = { firstMsAtMost2440: split.firstMs <= 2440,
+                           decodeAtLeast16_74: split.decodeRate >= 16.74 };
+    }
+    writeFileSync(join(out,'comparison.json'), JSON.stringify(report, null, 2));
     console.table(results.map(({dir, ...r}) => Object.fromEntries(Object.entries(r).map(([k,v]) =>
         [k, typeof v === 'number' ? +v.toFixed(2) : v]))));
     console.log('Hybrid vs GPU, % (lower firstMs is better):', delta);
+    if (split) {
+        console.log('Split vs GPU, %:', report.splitVsGpuPercent);
+        console.log('Split vs hybrid, %:', report.splitVsHybridPercent);
+        console.log('Split targets:', report.targets);
+    }
     console.log('Comparison saved in', out);
 }

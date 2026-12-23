@@ -31,6 +31,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -2604,6 +2605,8 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
         scfg.is_wddm = os::k_is_windows;
         scfg.use_l2_prefetch = true;
         scfg.use_vmm = cfg.kv_grow;
+        const char* selective = std::getenv("SEPPIA_SM75_GPU_PREFILL");
+        scfg.selective_prefill = selective && std::string_view(selective) == "1";
         std::vector<std::size_t> spill_layer_indices;
         int total_spilled_layers = 0;
         const auto e_cnt = static_cast<std::size_t>(experts);
@@ -2626,6 +2629,13 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
             desc.w13_stride_bytes = w13_tot / e_cnt;
             desc.w2_stride_bytes = w2_tot / e_cnt;
             desc.host_experts = ex;
+            if (scfg.selective_prefill) {
+                SEPPIA_CHECK(cfg.facts.cc() == 75 && packed_spill::supported(ex.w13_format) &&
+                                 packed_spill::supported(ex.w2_format),
+                             "selective hybrid prefill requires SM75 packed experts");
+                desc.mapped_w13 = static_cast<const std::byte*>(ex.w13);
+                desc.mapped_w2 = static_cast<const std::byte*>(ex.w2);
+            }
             desc.shape = nn::moe_shape(model, false);
             SEPPIA_CHECK(packed_spill::valid(ex, desc.shape, desc.w13_stride_bytes,
                                              desc.w2_stride_bytes),
