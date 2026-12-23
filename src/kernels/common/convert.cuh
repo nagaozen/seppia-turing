@@ -151,7 +151,8 @@ __device__ __forceinline__ uint32_t i8_sm_lo_to_bf16x2(uint32_t word) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
     const float lo = static_cast<float>(word & 127u) * 0.015625f;
     const float hi = static_cast<float>((word >> 16) & 127u) * 0.015625f;
-    return pack_bf16x2(lo, hi) | ((word & 0x00800080u) << 8);
+    // In the swizzled layout, signs for bytes 0 and 2 live in bytes 1 and 3.
+    return pack_bf16x2(lo, hi) | (word & 0x80008000u);
 #else
     uint32_t r;
     asm("fma.rn.bf16x2 %0, %1, %2, %3;"
