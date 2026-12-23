@@ -3,13 +3,14 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include <math_constants.h>
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 namespace seppia::kernels {
 
+inline constexpr float k_reduce_neg_inf = -std::numeric_limits<float>::infinity();
 inline constexpr float k_int8_sm_unit = 64.0f;
 
 __device__ __forceinline__ float to_f32(float v) { return v; }
@@ -320,7 +321,7 @@ __device__ __forceinline__ float block_reduce_sum_256(float v, float* sm8) {
 }
 
 __device__ __forceinline__ float block_reduce_max_256(float v, float* sm8,
-                                                      float neg_init = -CUDART_INF_F) {
+                                                      float neg_init = k_reduce_neg_inf) {
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     v = warp_reduce_max(v);
