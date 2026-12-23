@@ -1,3 +1,4 @@
+#include "models/common/spill/packed.h"
 #include "models/common/spill/host.h"
 
 #include "core/convert.h"
@@ -309,7 +310,86 @@ inline __m256 eval_gated_vec(__m256 g_raw, __m256 u_raw, bool is_softcap, float 
 
 inline float round_bf16_scalar(float x) noexcept { return bf16_to_f32(f32_to_bf16(x)); }
 
+// Unpack eight consecutive GGUF values into registers. Reuse them across
+// tokens routed to this expert without expanding a weight plane in RAM.
+inline float packed_half(const uint8_t* p) noexcept {
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(p[0] | (p[1] << 8))));
+}
+
+template <kernels::ExpertFormat F, bool Single>
+void packed_rows(const uint8_t* base, int begin, int end, int cols, const float* x,
+                 int nt, float* y, int stride) noexcept {
+    using kernels::ExpertFormat;
+    constexpr int block = F == ExpertFormat::q8_0 ? 32 : 256;
+    constexpr int bytes = packed_spill::row_bytes(F, block);
+    const int count = Single ? 1 : nt;
+    const auto load8 = [](const uint8_t* p) {
+        return _mm_loadl_epi64(reinterpret_cast<const __m128i*>(p));
+    };
+    for (int r = begin; r < end; ++r) {
+        __m256 acc[Single ? 1 : k_spill_tile_nt]{};
+        const auto* b = base + static_cast<std::size_t>(r) * packed_spill::row_bytes(F, cols);
+        for (int c = 0; c < cols; c += block, b += bytes) {
+            const float d = packed_half(b + (F == ExpertFormat::q6_k ? 208 : 0));
+            constexpr int group = F == ExpertFormat::q6_k ? 16 : 32;
+            for (int j = 0; j < block; j += group) {
+                float scale = d, bias = 0;
+                const int g = j / group;
+                if constexpr (F == ExpertFormat::q5_k) {
+                    const auto* s = b + 4;
+                    scale *= g < 4 ? s[g] & 63 : (s[g+4] & 15) | ((s[g-4] >> 6) << 4);
+                    bias = packed_half(b+2) * (g < 4 ? s[g+4] & 63 :
+                                               (s[g+4] >> 4) | ((s[g] >> 6) << 4));
+                } else if constexpr (F == ExpertFormat::q6_k) {
+                    scale *= static_cast<int8_t>(b[192 + g]);
+                }
+                for (int k = 0; k < group; k += 8) {
+                    __m128i q;
+                    if constexpr (F == ExpertFormat::q8_0) {
+                        q = load8(b + 2 + k);
+                    } else if constexpr (F == ExpertFormat::q5_k) {
+                        const auto lo = load8(b + 48 + (g / 2) * 32 + k);
+                        const auto hi = _mm_srl_epi16(load8(b + 16 + k), _mm_cvtsi32_si128(g));
+                        q = _mm_or_si128(_mm_and_si128(g & 1 ? _mm_srli_epi16(lo, 4) : lo,
+                                                       _mm_set1_epi8(15)),
+                                         _mm_slli_epi16(_mm_and_si128(hi, _mm_set1_epi8(1)), 4));
+                    } else {
+                        const int lane = (j % 32) + k;
+                        const int part = (j / 32) % 4;
+                        const auto lo = load8(b + (j / 128) * 64 + (part % 2) * 32 + lane);
+                        const auto hi = load8(b + 128 + (j / 128) * 32 + lane);
+                        const auto high = _mm_srl_epi16(hi, _mm_cvtsi32_si128(part * 2));
+                        q = _mm_or_si128(_mm_and_si128(part >= 2 ? _mm_srli_epi16(lo, 4) : lo,
+                                                       _mm_set1_epi8(15)),
+                                         _mm_slli_epi16(_mm_and_si128(high, _mm_set1_epi8(3)), 4));
+                        q = _mm_sub_epi8(q, _mm_set1_epi8(32));
+                    }
+                    const auto v = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q));
+                    const auto w = _mm256_fmsub_ps(v, _mm256_set1_ps(scale), _mm256_set1_ps(bias));
+                    for (int t = 0; t < count; ++t) {
+                        const auto a = _mm256_loadu_ps(x + t * cols + c + j + k);
+                        acc[t] = _mm256_fmadd_ps(w, a, acc[t]);
+                    }
+                }
+            }
+        }
+        for (int t = 0; t < count; ++t) y[t * stride + r - begin] = hsum_ps(acc[t]);
+    }
+}
+
 }  // namespace
+
+void packed_matvec_avx2(kernels::ExpertFormat fmt, const uint8_t* base, int begin, int end,
+                        int cols, const float* x, int nt, float* y, int stride) noexcept {
+    using kernels::ExpertFormat;
+    auto run = [&]<ExpertFormat F>() {
+        if (nt == 1) packed_rows<F, true>(base, begin, end, cols, x, nt, y, stride);
+        else packed_rows<F, false>(base, begin, end, cols, x, nt, y, stride);
+    };
+    if (fmt == ExpertFormat::q5_k) run.operator()<ExpertFormat::q5_k>();
+    else if (fmt == ExpertFormat::q6_k) run.operator()<ExpertFormat::q6_k>();
+    else run.operator()<ExpertFormat::q8_0>();
+}
 
 void mxfp4_matvec_avx2(const uint8_t* w_base, int row_begin, int row_end, int cols,
                        const float* x_f32, int nt, float* y_out, int y_stride) noexcept {

@@ -1,4 +1,7 @@
 #include "models/common/spill_moe.h"
+#include "models/common/spill/packed.h"
+#include <cstdio>
+#include <cstdlib>
 
 #include "core/check.h"
 #include "core/cuda_check.h"
@@ -1154,11 +1157,11 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
                      "SpillMoe::create: slot_weight must be positive finite");
         SEPPIA_CHECK(d.host_experts.w13 != nullptr && d.host_experts.w2 != nullptr,
                      "SpillMoe::create: host_experts pointers must be non-null");
-        SEPPIA_CHECK(d.host_experts.w13_format == kernels::ExpertFormat::mxfp4 &&
-                         d.host_experts.w2_format == kernels::ExpertFormat::mxfp4 &&
-                         d.host_experts.w13_layout == kernels::ExpertLayout::row_major &&
-                         d.host_experts.w2_layout == kernels::ExpertLayout::row_major,
-                     "SpillMoe::create: requires MXFP4 row-major experts");
+        SEPPIA_CHECK(packed_spill::valid(d.host_experts, d.shape, d.w13_stride_bytes,
+                                         d.w2_stride_bytes) &&
+                         (!packed_spill::supported(d.host_experts.w13_format) ||
+                          packed_spill::available()),
+                     "SpillMoe::create: unsupported CPU, expert layout or stride");
         SEPPIA_CHECK(kernels::is_supported_moe_act_layout(d.host_experts.gate_up, d.shape.act),
                      "SpillMoe::create: unsupported gate_up / MoeAct combination");
         SEPPIA_CHECK(d.w13_stride_bytes > 0 && d.w2_stride_bytes > 0,
@@ -1514,6 +1517,12 @@ void SpillMoe::settle_accepted(int accepted_rows) {
     impl.window_active.store(false, std::memory_order_release);
     impl.check_server_error();
 
+    static const bool audit = std::getenv("SEPPIA_SM75_AUDIT_SPILL") != nullptr;
+    if (audit) {
+        const auto count = impl.stat_cpu_misses.load(std::memory_order_relaxed);
+        std::fprintf(stderr, "[sm75-spill] rows=%d cpu_misses=%llu workers=%d\n",
+                     accepted_rows, static_cast<unsigned long long>(count), impl.pool->worker_count());
+    }
     const int rows = std::clamp(accepted_rows, 0, impl.cfg.max_decode_rows);
     const auto* h_log = reinterpret_cast<const int32_t*>(impl.h_log_all.data());
     uint64_t win_hits = 0;

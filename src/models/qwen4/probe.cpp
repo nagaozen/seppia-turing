@@ -2,6 +2,7 @@
 
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
+#include "models/common/spill/packed.h"
 #include "models/qwen4/arch.h"
 #include "models/qwen4/prompt.h"
 #include "seppia/vram.h"
@@ -139,6 +140,44 @@ std::size_t estimate_checkpoint_state_bytes(const ModelConfig& cfg, kv::Format k
     return gdn_b + ple_b + seal_b + tail_b;
 }
 
+// Mirror the separate gate/up conversion in load.cpp. The memory plan must
+// budget the resulting Q8_0 rows, including when benchmarking GPU-only spill.
+void probe_packed_spill(const checkpoint::Bundle& bundle, const ModelConfig& cfg,
+                        gpu::ModelFootprint& fp) {
+    using F = weights::ExpertFormat;
+    if (cfg.hidden != 2048 || cfg.inter_size != 512 || cfg.top_k != 8 ||
+        cfg.experts != 256 || fp.moe_layers.empty()) return;
+    auto layers = fp.moe_layers;
+    bool has_k = false;
+    for (auto& layer : layers) {
+        const std::string prefix = "blk." + std::to_string(layer.layer) + ".ffn_";
+        auto format = [&](const char* suffix) -> std::optional<F> {
+            const auto* tensor = bundle.find(prefix + suffix);
+            if (!tensor) return std::nullopt;
+            return model::storage_to_expert(tensor->storage);
+        };
+        auto gu = format("gate_up_exps.weight");
+        if (!bundle.contains(prefix + "gate_up_exps.weight")) {
+            gu = format("gate_exps.weight");
+            const auto up = format("up_exps.weight");
+            if (!gu || !up || !packed_spill::supported(*gu) || !packed_spill::supported(*up))
+                return;
+            if (*gu != *up) gu = F::q8_0;
+        }
+        const auto down = format("down_exps.weight");
+        if (!gu || !down || !packed_spill::supported(*gu) || !packed_spill::supported(*down))
+            return;
+        has_k |= *gu != F::q8_0 || *down != F::q8_0;
+        const auto bytes = 2 * cfg.inter_size * packed_spill::row_bytes(*gu, cfg.hidden) +
+                           cfg.hidden * packed_spill::row_bytes(*down, cfg.inter_size);
+        layer.expert_slab_bytes = std::max(layer.expert_slab_bytes, bytes);
+    }
+    if (!has_k) return;
+    fp.moe_layers = std::move(layers);
+    fp.supports_cpu_miss_compute = true;
+    fp.packed_cpu_miss_opt_in = true;
+}
+
 gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     const ModelConfig cfg = in.config.hidden > 0 ? in.config : default_config();
     gpu::ModelFootprint fp =
@@ -153,7 +192,12 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     bool is_safetensors = false;
     if (!in.model_path.empty()) {
         try {
-            is_safetensors = checkpoint::Bundle(in.model_path).gguf() == nullptr;
+            const checkpoint::Bundle bundle(in.model_path);
+            is_safetensors = bundle.gguf() == nullptr;
+            if (!is_safetensors && in.facts.cc() == 75 && in.loras.empty() &&
+                packed_spill::available()) {
+                probe_packed_spill(bundle, cfg, fp);
+            }
         } catch (...) {
         }
     }

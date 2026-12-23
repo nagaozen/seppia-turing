@@ -141,6 +141,8 @@ struct ModelFootprint {
     bool supports_nvme_experts = false;
     bool supports_mmap_experts = false;
     bool supports_cpu_miss_compute = false;
+    // Experimental packed GGUF spill requires an explicit hybrid request.
+    bool packed_cpu_miss_opt_in = false;
     bool supports_kv_grow = true;
     int max_position_embeddings = 0;
 };

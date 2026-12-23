@@ -24,6 +24,7 @@
 #include "nn/moe.h"
 #include "seppia/kv.h"
 #include "weights/repack_moe.h"
+#include "models/common/spill/packed.h"
 
 #include <cuda_runtime.h>
 
@@ -2614,12 +2615,6 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
             ++total_spilled_layers;
             if (lp.primary_vram_slots <= 0) continue;
             const weights::Expert& ex = w.layers[il].moe.experts;
-            if (ex.w13_format != weights::ExpertFormat::mxfp4 ||
-                ex.w2_format != weights::ExpertFormat::mxfp4 ||
-                ex.w13_layout != weights::ExpertLayout::row_major ||
-                ex.w2_layout != weights::ExpertLayout::row_major) {
-                continue;
-            }
             const std::size_t w13_tot = pinned_bytes(w.moe_pinned, ex.w13);
             const std::size_t w2_tot = pinned_bytes(w.moe_pinned, ex.w2);
             if (w13_tot == 0 || w2_tot == 0 || (w13_tot % e_cnt) != 0 || (w2_tot % e_cnt) != 0) {
@@ -2633,11 +2628,21 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
             desc.w2_stride_bytes = w2_tot / e_cnt;
             desc.host_experts = ex;
             desc.shape = nn::moe_shape(model, false);
+            SEPPIA_CHECK(packed_spill::valid(ex, desc.shape, desc.w13_stride_bytes,
+                                             desc.w2_stride_bytes),
+                         "qwen4 hybrid: unsupported packed layout or stride");
+            // Pinned memory can have a distinct CUDA device alias under WDDM.
+            for (const auto& pin : w.moe_pinned) {
+                if (pin.device_ptr() == ex.w13) desc.host_experts.w13 = pin.data();
+                if (pin.device_ptr() == ex.w2) desc.host_experts.w2 = pin.data();
+            }
             scfg.layers.push_back(desc);
             spill_layer_indices.push_back(il);
         }
-        if (!scfg.layers.empty() &&
-            static_cast<int>(scfg.layers.size()) == total_spilled_layers) {
+        SEPPIA_CHECK(!scfg.layers.empty() &&
+                         static_cast<int>(scfg.layers.size()) == total_spilled_layers,
+                     "qwen4 hybrid: missing pinned weights or live slots");
+        {
             w.spill_moe = SpillMoe::create(scfg, cfg.facts, stream);
             for (std::size_t si = 0; si < spill_layer_indices.size(); ++si) {
                 LayerWeights& lw = w.layers[spill_layer_indices[si]];
