@@ -31,6 +31,15 @@
       }
     },
     {
+      "name": "sm75",
+      "inherits": "dev",
+      "displayName": "Experimental Turing CLI (sm_75)",
+      "binaryDir": "${sourceDir}/build/sm75",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "75"
+      }
+    },
+    {
       "name": "sm80",
       "inherits": "dev",
       "displayName": "A100 (sm_80)",
@@ -119,6 +128,12 @@
     {
       "name": "dev",
       "configurePreset": "dev"
+    },
+    {
+      "name": "sm75",
+      "configurePreset": "sm75",
+      "targets": ["seppia"],
+      "jobs": 2
     },
     {
       "name": "sm80",

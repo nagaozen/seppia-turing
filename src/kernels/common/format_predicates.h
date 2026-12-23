@@ -63,7 +63,7 @@ inline bool is_split_q8_0_weight(const weights::Dense& w) noexcept {
 }
 
 inline bool supports_q8_tc_gemm_shape(const weights::Dense& w, const gpu::Facts& facts) noexcept {
-    if (facts.cc_major < 8) return false;
+    if (facts.cc_major < 8 && !(facts.cc_major == 7 && facts.cc_minor == 5)) return false;
     if (w.format != weights::DenseFormat::q8_0 || w.layout != weights::DenseLayout::row_major) {
         return false;
     }

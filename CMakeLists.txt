@@ -13,6 +13,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+set(SEPPIA_SM75_ONLY OFF)
 set(SEPPIA_HAS_SM120A_ENABLED OFF)
 if(SEPPIA_ENABLE_CUDA)
   enable_language(CUDA)
@@ -21,6 +22,14 @@ if(SEPPIA_ENABLE_CUDA)
   set(CMAKE_CUDA_EXTENSIONS OFF)
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     set(CMAKE_CUDA_ARCHITECTURES 86 89 120)
+  endif()
+  if(CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)75(-(real|virtual))?(;|$)")
+    foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
+      if(NOT _arch MATCHES "^75(-(real|virtual))?$")
+        message(FATAL_ERROR "SM75 requires a separate build for recurrent prefill. Use --preset sm75.")
+      endif()
+    endforeach()
+    set(SEPPIA_SM75_ONLY ON)
   endif()
   find_package(CUDAToolkit REQUIRED)
 
@@ -561,6 +570,17 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/moe/wgemm_int8.cu
     src/kernels/moe/wgemm_q8.cu
   )
+  if(SEPPIA_SM75_ONLY)
+    # Bound peak ptxas memory without dropping any shapes or formats.
+    set_property(SOURCE src/kernels/moe/wgemm.cu APPEND PROPERTY
+                 COMPILE_DEFINITIONS SEPPIA_WGEMM_SPLIT=1)
+    target_sources(seppia_kernels_moe PRIVATE
+      src/kernels/moe/wgemm_softcap.cu
+      src/kernels/moe/wgemm_down.cu
+    )
+    set_property(SOURCE src/models/nemochonk/kernels/gdp_wy.cu APPEND PROPERTY
+                 COMPILE_DEFINITIONS SEPPIA_GDP_RECURRENT_PREFILL=1)
+  endif()
   seppia_link(seppia_kernels_moe PUBLIC seppia_kernels_common seppia_core_cuda)
 
   seppia_static_library(seppia_kernels_head
@@ -618,6 +638,11 @@ if(SEPPIA_ENABLE_CUDA)
   )
   target_link_libraries(seppia_kernels_rope PUBLIC seppia_kernels_common seppia_core_cuda)
 
+  # GDN workspace sizing and launch selection must agree in host and device passes.
+  if(SEPPIA_SM75_ONLY)
+    set_property(SOURCE src/kernels/gdn/prefill.cu APPEND PROPERTY
+                 COMPILE_DEFINITIONS SEPPIA_GDN_RECURRENT_PREFILL=1)
+  endif()
   seppia_static_library(seppia_kernels_gdn
     src/kernels/gdn/conv1d.cu
     src/kernels/gdn/norm_gated.cu
@@ -1237,6 +1262,9 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l0 nn_primitives tests/l0/nn_primitives.cpp seppia_models_common seppia_gpu_cuda)
     seppia_add_test(l0 models_lora_fold tests/l0/models_lora_fold.cpp seppia_lora seppia_gpu_cuda)
     seppia_add_test(l0 kernels_dense_gemv tests/l0/kernels_dense_gemv.cpp seppia_nn seppia_kernels_dense seppia_kernels_blas seppia_gpu_cuda seppia_models_common_host)
+    if(SEPPIA_SM75_ONLY)
+      seppia_add_test(l0 kernels_sm75_kquant tests/l0/kernels_sm75_kquant.cpp seppia_kernels_moe CUDA::cudart)
+    endif()
     seppia_add_test(l0 kernels_q8_tc_gemm tests/l0/kernels_q8_tc_gemm.cpp seppia_nn seppia_kernels_dense seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 kernels_qwen4_sh9_and_hc tests/l0/kernels_qwen4_sh9_and_hc.cpp seppia_model_qwen4 seppia_nn seppia_kernels_dense seppia_kernels_moe seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 kernels_qwen4_ple tests/l0/kernels_qwen4_ple.cpp seppia_model_qwen4 seppia_gpu_cuda seppia_models_common_host)

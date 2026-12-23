@@ -15,6 +15,30 @@
 #include <cstdint>
 
 namespace seppia::models::nemochonk::kernels_nc {
+#ifdef SEPPIA_GDP_RECURRENT_PREFILL
+std::size_t gdp_prefill_wy_scratch_bytes(int, const GdpShape&) noexcept { return 0; }
+
+void gdp_prefill_wy(const void* qkv_bf16, const void* a_bf16, const void* b_bf16,
+                    const float* neg_exp_a, const float* dt_bias, float* rec_state_f32,
+                    void* out_bf16, int tokens, const GdpShape& shape, void*, std::size_t,
+                    Stream stream) {
+    if (tokens <= 0) return;
+    SEPPIA_CHECK(qkv_bf16 && a_bf16 && b_bf16 && neg_exp_a && dt_bias && rec_state_f32 && out_bf16,
+                 "gdp_prefill_wy: null pointer");
+    auto* qkv = static_cast<const __nv_bfloat16*>(qkv_bf16);
+    auto* a = static_cast<const __nv_bfloat16*>(a_bf16);
+    auto* b = static_cast<const __nv_bfloat16*>(b_bf16);
+    auto* out = static_cast<__nv_bfloat16*>(out_bf16);
+    for (int start = 0; start < tokens;) {
+        const int count = std::min(tokens - start, k_wy_strip_tokens);
+        const auto t = static_cast<std::size_t>(start);
+        gdp_decode(qkv + t * shape.channels(), a + t * shape.heads,
+                   b + t * shape.heads * shape.num_updates, neg_exp_a, dt_bias, rec_state_f32,
+                   out + t * shape.out_dim(), count, shape, true, nullptr, stream);
+        start += count;
+    }
+}
+#else
 namespace {
 
 constexpr int k_chunk = 10;
@@ -942,5 +966,6 @@ void gdp_prefill_wy(const void* qkv_bf16, const void* a_bf16, const void* b_bf16
         }
     }
 }
+#endif
 
 }  // namespace seppia::models::nemochonk::kernels_nc

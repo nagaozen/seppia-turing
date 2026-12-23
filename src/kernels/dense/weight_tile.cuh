@@ -54,10 +54,14 @@ __device__ __forceinline__ float dot_bf16x2_bf16x2(const uint32_t (&w_bf16x2)[4]
 // Bit-places E4M3 into BF16 (val * 2^-120, subnormals preserved); FMA by 2^120 (+ -0.0) is exact.
 __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2_perm(uint32_t word, uint32_t perm) {
     const uint32_t w = __byte_perm(word, 0u, perm);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    return fp8x::sm75_e4m3_to_bf16(w) | (fp8x::sm75_e4m3_to_bf16(w >> 16) << 16);
+#else
     const uint32_t b = ((w << 4) & 0x07F007F0u) | ((w << 8) & 0x80008000u);
     uint32_t r;
     asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(b), "r"(0x7B807B80u), "r"(0x80008000u));
     return r;
+#endif
 }
 
 __device__ __forceinline__ uint32_t e4m3_lo_to_bf16x2(uint32_t word) {

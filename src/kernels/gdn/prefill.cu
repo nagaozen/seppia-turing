@@ -13,6 +13,7 @@ namespace seppia::kernels::gdn {
 namespace {
 
 constexpr int k_head_dim = 128;
+#ifndef SEPPIA_GDN_RECURRENT_PREFILL
 constexpr int k_chunk = 32;
 constexpr int k_chunk16 = 16;
 constexpr int k_v_tile = 32;
@@ -1425,6 +1426,7 @@ void dispatch_prefill_kernel(const Shape& shape, const __nv_bfloat16* q, const _
         shape.v_heads, shape.v_per_k(), tokens, shape.rms_eps);
     CUDA_CHECK(cudaGetLastError());
 }
+#endif
 
 template <class StateT, class OutT>
 void launch_prefill(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
@@ -1435,34 +1437,51 @@ void launch_prefill(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloa
     detail::validate_delta_shape(shape, q, k, v, q_stride, k_stride, v_stride, out, tokens);
     if (tokens == 0) return;
     SEPPIA_CHECK(g && beta, "gdn::prefill: null g or beta pointer");
-    if (shape.head_dim != k_head_dim) {
-        if constexpr (std::is_same_v<StateT, float>) {
-            recurrent_step(shape, q, k, v, q_stride, k_stride, v_stride, g, beta, state_in,
-                           state_out, out, tokens, stream);
-        } else {
-            recurrent_step_snap16(shape, q, k, v, q_stride, k_stride, v_stride, g, beta, state_in,
-                                  state_out, out, tokens, stream, nullptr);
-        }
+#ifndef SEPPIA_GDN_RECURRENT_PREFILL
+    if (shape.head_dim == k_head_dim) {
+        dispatch_bool(shape.head_map == HeadMap::tiled, [&](auto tiled_c) {
+            dispatch_prefill_kernel<StateT, OutT, decltype(tiled_c)::value>(
+                shape, q, k, v, q_stride, k_stride, v_stride, g, beta, state_in, state_out, out,
+                tokens, stream, workspace, workspace_bytes);
+        });
         return;
     }
-
-    dispatch_bool(shape.head_map == HeadMap::tiled, [&](auto tiled_c) {
-        dispatch_prefill_kernel<StateT, OutT, decltype(tiled_c)::value>(
-            shape, q, k, v, q_stride, k_stride, v_stride, g, beta, state_in, state_out, out,
-            tokens, stream, workspace, workspace_bytes);
-    });
+#else
+    (void)workspace;
+    (void)workspace_bytes;
+#endif
+    if constexpr (std::is_same_v<StateT, float>) {
+        recurrent_step(shape, q, k, v, q_stride, k_stride, v_stride, g, beta, state_in,
+                       state_out, out, tokens, stream);
+    } else {
+        recurrent_step_snap16(shape, q, k, v, q_stride, k_stride, v_stride, g, beta, state_in,
+                              state_out, out, tokens, stream, nullptr);
+    }
 }
 
 }  // namespace
 
 std::size_t prefill_workspace_bytes(const Shape& shape, int tokens) noexcept {
+#ifndef SEPPIA_GDN_RECURRENT_PREFILL
     if (tokens < k_chunk16) return 0;
     return wy16_workspace_bytes(shape, tokens);
+#else
+    (void)shape;
+    (void)tokens;
+    return 0;
+#endif
 }
 
 std::size_t prefill_conv_workspace_bytes(const Shape& shape, int tokens) noexcept {
     if (shape.conv_k != 4) return 0;
+#ifndef SEPPIA_GDN_RECURRENT_PREFILL
     return wy16_workspace_bytes(shape, tokens);
+#else
+    if (shape.head_dim != k_head_dim || tokens <= 0 || shape.k_heads <= 0 || shape.v_heads <= 0)
+        return 0;
+    return math::align_up(static_cast<std::size_t>(tokens) * shape.qkv_dim() *
+                              sizeof(__nv_bfloat16), std::size_t{256});
+#endif
 }
 
 void prefill_conv(const Shape& shape, const PrefillConvArgs& args, cudaStream_t stream) {
@@ -1483,6 +1502,7 @@ void prefill_conv(const Shape& shape, const PrefillConvArgs& args, cudaStream_t 
                      ((reinterpret_cast<std::uintptr_t>(args.workspace) & 15u) == 0u),
                  "gdn::prefill_conv: insufficient or unaligned workspace");
 
+#ifndef SEPPIA_GDN_RECURRENT_PREFILL
     const Wy16Views wv = slice_wy16_workspace(shape, args.tokens, args.workspace);
     const dim3 prep_grid(static_cast<unsigned>(shape.k_heads),
                          static_cast<unsigned>(wv.num_chunks));
@@ -1516,6 +1536,16 @@ void prefill_conv(const Shape& shape, const PrefillConvArgs& args, cudaStream_t 
             qkv_dim);
         CUDA_CHECK(cudaGetLastError());
     }
+#else
+    // Materialize packed BF16 Q/K/V on the same stream before applying the gates.
+    auto* qkv = static_cast<__nv_bfloat16*>(args.workspace);
+    conv1d_silu_strided(args.qkv, args.qkv_stride, args.conv_w, args.conv_state_in,
+                        args.conv_state_out, qkv, args.tokens, qkv_dim, shape.conv_k, stream);
+    recurrent_step_fused(shape, qkv, qkv + shape.key_dim(), qkv + 2 * shape.key_dim(),
+                         qkv_dim, qkv_dim, qkv_dim, args.a, args.b, args.a_log, args.dt_bias,
+                         args.a_is_neg_exp, args.state_in, args.state_out, args.out, args.tokens,
+                         stream, nullptr, -1, -1, args.ba_stride);
+#endif
 }
 
 void prefill(const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k,
