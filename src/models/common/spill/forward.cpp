@@ -362,6 +362,7 @@ struct SpillMoe::Impl {
 
     cuda::DeviceBuffer d_tab_all;
     cuda::DeviceBuffer prefill_metadata;
+    kernels::moe::cache::StagePipeline pipeline{};
     cuda::DeviceBuffer d_log_all;
     cuda::DeviceBuffer d_seq;
     cuda::DeviceBuffer d_merge_state;
@@ -1242,6 +1243,16 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
         for (const auto& lr : impl.layers)
             bytes += cache::bytes(lr.desc.shape.experts, lr.max_slots);
         impl.prefill_metadata = cuda::DeviceBuffer(bytes);
+        // Selective prefill bypasses the full-layer banks, so their events
+        // are available for alternating per-projection staging buffers.
+        const char* overlap = std::getenv("SEPPIA_SM75_OVERLAP");
+        if (overlap && std::strcmp(overlap, "1") == 0) {
+            impl.pipeline.stream = impl.copy_stream.get();
+            for (int b = 0; b < 2; ++b) {
+                impl.pipeline.ready[b] = impl.prefill.ready_ev[b].get();
+                impl.pipeline.consumed[b] = impl.prefill.done_ev[b].get();
+            }
+        }
         auto* base = static_cast<std::byte*>(impl.prefill_metadata.data());
         for (auto& lr : impl.layers) {
             const auto& d = lr.desc;
@@ -1254,6 +1265,7 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
             // map and weight planes afterwards so prefill never reseeds them.
             cache::seed(t, setup_stream);
             t.expert_slot = static_cast<int32_t*>(impl.d_tab_all.data()) + lr.tab_offset;
+            if (impl.pipeline.stream) t.pipeline = &impl.pipeline;
             t.min_occupied_slots = 0;  // VMM lending can empty slots.
             t.planes[0] = {d.mapped_w13, static_cast<std::byte*>(lr.w13_heap.base()),
                            d.w13_stride_bytes};

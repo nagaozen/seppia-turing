@@ -10,7 +10,8 @@ export function measure(dir, mode, log) {
     const plan = read(dir, 'plan.json');
     const { suite, rows } = read(dir, 'benchmark.json');
     const runs = rows.slice(1);
-    const expected = mode === 'split' ? 'hybrid' : mode;
+    const splitMode = mode === 'split' || mode === 'overlap';
+    const expected = splitMode ? 'hybrid' : mode;
     if (plan.resolved_spill_mode !== expected || plan.fitted_ctx_tokens !== 2048 ||
         plan.resolved_kv_format !== 'int8' || /spill_mode_gpu_fallback|moe_prefill_bf16_fallback/.test(log))
         throw Error('Unexpected plan or runtime fallback in ' + dir);
@@ -35,7 +36,9 @@ export function measure(dir, mode, log) {
         throw Error('Baseline used CPU spill');
     const projections = [...log.matchAll(/\[sm75-moe\] (gate_up|down) (q5_k|q6_k|q8_0) 228\b/g)];
     const selective = [...log.matchAll(/\[sm75-selective\] prompt=(\d+) layers=(\d+) cpu_delta=(\d+)/g)];
-    if (mode === 'split') {
+    const pipeline = [...log.matchAll(/\[sm75-overlap\] batches=(\d+)/g)];
+    if (mode !== 'overlap' && pipeline.length) throw Error('Overlap leaked into a control');
+    if (splitMode) {
         if (selective.map(m => m[1]).join(',') !== '47,228,228,228' ||
             selective.some(m => m[2] !== '40' || m[3] !== '0') ||
             samples.some(m => m[1] !== '1') || log.includes('spill_prefill_decode_fallback'))
@@ -46,6 +49,12 @@ export function measure(dir, mode, log) {
         // Each prefill ends before its decode windows. Exclude any pending
         // step from the previous request by using the next prefill as a fence.
         for (const [i, marker] of selective.entries()) {
+            if (mode === 'overlap') {
+                const dispatches = pipeline.filter(m => m.index > (selective[i-1]?.index ?? -1)
+                    && m.index < marker.index);
+                if (dispatches.length !== 80 || dispatches.some(m => +m[1] < 2))
+                    throw Error('Missing double-buffered projections for prompt ' + i);
+            }
             if (!i) continue;  // Warmup can stop after any number of tokens.
             requireNative(projections.filter(m => m.index > selective[i-1].index &&
                 m.index < marker.index), 'split prompt ' + i);
@@ -82,42 +91,50 @@ function difference(result, base) {
     return delta;
 }
 
-export function compare(script, model, out, includeSplit = false) {
+export function compare(script, model, out, includeSplit = false, overlapTrial = false) {
     if (process.env.SEPPIA_SM75_MOE_BF16 === '1') throw Error('Unset SEPPIA_SM75_MOE_BF16 first');
     const results = [];
-    for (const mode of includeSplit ? ['gpu', 'hybrid', 'split'] : ['gpu', 'hybrid']) {
+    const modes = overlapTrial ? ['split', 'overlap'] :
+        includeSplit ? ['gpu', 'hybrid', 'split'] : ['gpu', 'hybrid'];
+    for (const mode of modes) {
+        const selective = mode === 'split' || mode === 'overlap';
         console.log('Running', mode, 'copy-v2 on a fresh server. Output follows after shutdown.');
         const child = spawnSync(process.execPath, [script, model, '--bench-no-cache'], {
             encoding: 'utf8', maxBuffer: 32*1024*1024,
-            env: { ...process.env, SEPPIA_SM75_BENCH_SPILL: mode === 'split' ? 'hybrid' : mode,
-                   SEPPIA_SM75_GPU_PREFILL: mode === 'split' ? '1' : '0',
+            env: { ...process.env, SEPPIA_SM75_BENCH_SPILL: selective ? 'hybrid' : mode,
+                   SEPPIA_SM75_OVERLAP: mode === 'overlap' ? '1' : '0',
+                   SEPPIA_SM75_GPU_PREFILL: selective ? '1' : '0',
                    SEPPIA_SM75_AUDIT_MOE: '1', SEPPIA_SM75_AUDIT_SPILL: '1' }
         });
         if (child.error) throw child.error;
         const log = child.stdout + '\n' + child.stderr;
         writeFileSync(join(out, mode + '.log'), log);
-        console.log(log.replace(/^\[sm75-(?:moe|spill)\].*\r?\n/gm, '').trim());
+        console.log(log.replace(/^\[sm75-(?:moe|spill|overlap)\].*\r?\n/gm, '').trim());
         if (child.status !== 0) throw Error(mode + ' failed. No comparison. See ' + out);
         const dir = /^Run directory: (.+)$/m.exec(child.stdout)?.[1]?.trim();
         if (!dir) throw Error('Missing run directory');
         results.push(measure(dir, mode, log));
     }
-    const [gpu, hybrid, split] = results;
-    if (results.some(r => r.ple !== gpu.ple)) throw Error('PLE modes differ. No comparison.');
-    const delta = difference(hybrid, gpu);
-    const report = { gpu, hybrid, deltaPercent: delta };
-    if (split) {
-        report.split = split;
+    if (results.some(r => r.ple !== results[0].ple)) throw Error('PLE modes differ. No comparison.');
+    const report = Object.fromEntries(results.map(r => [r.mode, r]));
+    const { gpu, hybrid, split, overlap } = report;
+    if (gpu) report.deltaPercent = difference(hybrid, gpu);
+    if (split && gpu) {
         report.splitVsGpuPercent = difference(split, gpu);
         report.splitVsHybridPercent = difference(split, hybrid);
-        report.targets = { firstMsAtMost2440: split.firstMs <= 2440,
-                           decodeAtLeast16_74: split.decodeRate >= 16.74 };
     }
+    if (overlap) report.overlapVsSplitPercent = difference(overlap, split);
+    const candidate = overlap ?? split;
+    if (candidate) report.targets = { firstMsAtMost2440: candidate.firstMs <= 2440,
+                                      decodeAtLeast16_74: candidate.decodeRate >= 16.74 };
     writeFileSync(join(out,'comparison.json'), JSON.stringify(report, null, 2));
     console.table(results.map(({dir, ...r}) => Object.fromEntries(Object.entries(r).map(([k,v]) =>
         [k, typeof v === 'number' ? +v.toFixed(2) : v]))));
-    console.log('Hybrid vs GPU, % (lower firstMs is better):', delta);
-    if (split) {
+    if (gpu) console.log('Hybrid vs GPU, % (lower firstMs is better):', report.deltaPercent);
+    if (overlap) {
+        console.log('Overlap vs split, %:', report.overlapVsSplitPercent);
+        console.log('Overlap targets:', report.targets);
+    } else if (split) {
         console.log('Split vs GPU, %:', report.splitVsGpuPercent);
         console.log('Split vs hybrid, %:', report.splitVsHybridPercent);
         console.log('Split targets:', report.targets);

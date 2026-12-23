@@ -52,3 +52,12 @@ test('reject incomplete or mixed execution paths', t => {
         log + '\nmoe_prefill_bf16_fallback'
     ]) assert.throws(() => measure(dir, 'split', bad));
 });
+
+test('overlap requires both banks on every projection, including warmup', t => {
+    const { dir, log } = fixture(t);
+    const both = log.replaceAll('[sm75-moe]', '[sm75-overlap] batches=8\n[sm75-moe]');
+    assert.equal(measure(dir, 'overlap', both).native228, 240);
+    assert.throws(() => measure(dir, 'split', both), /leaked/);
+    assert.throws(() => measure(dir, 'overlap', log), /double-buffered/);
+    assert.throws(() => measure(dir, 'overlap', both.replace('batches=8', 'batches=1')), /double-buffered/);
+});
