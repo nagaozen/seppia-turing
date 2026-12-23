@@ -807,10 +807,34 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
 
 }  // namespace
 
+// The SM75 build compiles gate/up, soft-capped gate/up and down separately.
+// Discard the other softcap specialization before instantiating its CUDA kernels.
+#if defined(SEPPIA_WGEMM_SPLIT)
+void wgemm_gate_up_softcap(const Expert&, const uint16_t*, int, const RouteWork&, uint16_t*,
+                           cudaStream_t, const float2*);
+#endif
+
+#if defined(SEPPIA_WGEMM_SOFTCAP_ONLY)
+void wgemm_gate_up_softcap(const Expert& expert, const uint16_t* x_bf16, int tokens,
+                           const RouteWork& work, uint16_t* act_bf16, cudaStream_t stream,
+                           const float2* delta_gu) {
+#elif !defined(SEPPIA_WGEMM_DOWN_ONLY)
 void wgemm_gate_up(const Expert& expert, const uint16_t* x_bf16, int tokens,
                    const RouteWork& work, uint16_t* act_bf16, const LaunchPolicy&,
                    cudaStream_t stream, const float2* delta_gu) {
+#if defined(SEPPIA_WGEMM_SPLIT)
+    if (work.shape.softcap_act) {
+        return wgemm_gate_up_softcap(expert, x_bf16, tokens, work, act_bf16, stream, delta_gu);
+    }
+#endif
+#endif
+#ifndef SEPPIA_WGEMM_DOWN_ONLY
     dispatch_wgemm_shape<WgemmMode::up>(work.shape, [&](auto h_c, auto i_c, auto soft_c) {
+#if defined(SEPPIA_WGEMM_SOFTCAP_ONLY)
+        if constexpr (decltype(soft_c)::value)
+#elif defined(SEPPIA_WGEMM_SPLIT)
+        if constexpr (!decltype(soft_c)::value)
+#endif
         run_wgemm_bf16<std::decay_t<decltype(h_c)>::value, std::decay_t<decltype(i_c)>::value,
                        WgemmMode::up, std::decay_t<decltype(soft_c)>::value>(
             expert.w13, expert.w13_scale, expert.w13_factor, expert.w13_format, expert.gate_up,
@@ -818,7 +842,9 @@ void wgemm_gate_up(const Expert& expert, const uint16_t* x_bf16, int tokens,
             "moe::wgemm_gate_up: invalid args", delta_gu);
     });
 }
+#endif
 
+#if !defined(SEPPIA_WGEMM_SPLIT) && !defined(SEPPIA_WGEMM_SOFTCAP_ONLY)
 void wgemm_down(const Expert& expert, const uint16_t* act_bf16, int tokens,
                 const RouteWork& work, uint16_t* down_bf16, const LaunchPolicy&, cudaStream_t stream) {
     dispatch_wgemm_shape<WgemmMode::down>(work.shape, [&](auto h_c, auto i_c, auto soft_c) {
@@ -829,8 +855,9 @@ void wgemm_down(const Expert& expert, const uint16_t* act_bf16, int tokens,
             "moe::wgemm_down: invalid args");
     });
 }
+#endif
 
-#ifndef SEPPIA_HAS_SM120A
+#if !defined(SEPPIA_HAS_SM120A) && !defined(SEPPIA_WGEMM_SOFTCAP_ONLY) && !defined(SEPPIA_WGEMM_DOWN_ONLY)
 bool wgemm_nvfp4_supported(ExpertFormat, GateUpLayout, bool, const LaunchPolicy&,
                            const Shape&) noexcept {
     return false;
