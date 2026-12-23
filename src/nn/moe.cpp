@@ -2,6 +2,7 @@
 
 #include "core/cuda_check.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "core/perf.h"
 #include "kernels/dense/dense.h"
 #include "kernels/moe/nvfp4_decode.h"
@@ -129,6 +130,10 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
                        const kernels::moe::LaunchPolicy& policy, const kernels::moe::Shape& shape,
                        bool force_bf16 = false, const float2* delta_gu = nullptr) {
     force_bf16 = force_bf16 || (delta_gu != nullptr);
+    if (policy.cc == 75) {
+        static const bool control = env::flag("SEPPIA_SM75_MOE_BF16").value_or(false);
+        force_bf16 = force_bf16 || control;
+    }
     const PrefillGemmKind kind =
         pick_moe_prefill_gemm(fmt, layout, is_gate_up, tokens, policy, shape, force_bf16);
     const int mma_min_tokens =

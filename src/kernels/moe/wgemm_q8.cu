@@ -1,6 +1,5 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
-#include "core/os.h"
 #include "kernels/common/format_predicates.h"
 #include "kernels/common/pdl.cuh"
 #include "kernels/moe/wgemm_q8_formats.cuh"
@@ -43,12 +42,6 @@ static_assert(sm75_tile_bytes<ExpertFormat::q8_0>() == 28672);
 
 constexpr bool sm75_format(ExpertFormat fmt) noexcept {
     return fmt == ExpertFormat::q5_k || fmt == ExpertFormat::q6_k || fmt == ExpertFormat::q8_0;
-}
-
-bool use_sm75_kquant(ExpertFormat fmt) noexcept {
-    if (!sm75_format(fmt)) return false;
-    static const bool disabled = env::flag("SEPPIA_SM75_MOE_BF16").value_or(false);
-    return !disabled;
 }
 
 template <ExpertFormat k_fmt>
@@ -634,7 +627,7 @@ void run_wgemm_q8(const void* codes, ExpertFormat fmt, GateUpLayout layout,
 
 bool wgemm_q8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
                         const LaunchPolicy& policy, const Shape& shape) noexcept {
-    if (policy.cc < 80 && (policy.cc != 75 || !use_sm75_kquant(format))) return false;
+    if (policy.cc < 80 && (policy.cc != 75 || !sm75_format(format))) return false;
     if (is_up && !is_supported_moe_act_layout(layout, shape.act)) return false;
     const int k = is_up ? shape.hidden : shape.inter;
     const int n = is_up ? w13_rows(layout, shape.inter) : shape.hidden;

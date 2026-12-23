@@ -1,5 +1,4 @@
 #include "sm75_matrix.h"
-// Exercise production quantization, routed gate/up and scattered down on SM75.
 #include "kernels/moe/moe.h"
 #include "core/cuda_check.h"
 
@@ -43,7 +42,7 @@ void check(m::LaunchPolicy policy, F fmt, bool up, G layout, int tr, bool soft) 
     const int ne = up ? 2 * I : H;
     m::Shape shape{H, I, 2, 1, soft};
     if (!m::wgemm_q8_supported(fmt, layout, up, policy, shape))
-        throw std::runtime_error("SM75 K-quant dispatch unavailable. Check SEPPIA_SM75_MOE_BF16.");
+        throw std::runtime_error("SM75 K-quant dispatch unavailable.");
     Matrix matrix(fmt, 2 * ne, cols);
     std::vector<uint16_t> x(rows * cols);
     std::vector<int32_t> token(rows), dst(rows);
@@ -145,6 +144,8 @@ int main() try {
         throw std::runtime_error("Unexpected K-quant dispatch boundary");
     for (F fmt : {F::q5_k, F::q6_k, F::q8_0}) {
         check(p, fmt, true, G::split, 32, false);
+        check(p, fmt, true, G::split, 128, true);
+        check(p, fmt, true, G::interleaved, 32, false);
         check(p, fmt, true, G::interleaved, 128, true);
         check(p, fmt, false, G::interleaved, 32, false);
         check(p, fmt, false, G::interleaved, 128, false);

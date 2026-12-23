@@ -12,8 +12,6 @@ inline uint16_t bf(float f) {
 inline float fp(uint16_t b) { return std::bit_cast<float>(uint32_t(b) << 16); }
 inline float round_b(float x) { return fp(bf(x)); }
 
-// Derive the reference from the GGUF bytes, independently of device unpacking.
-// d = 2^-14, dmin = 2^-10. Vary every packed field, including high bits.
 struct Matrix {
     std::vector<uint8_t> bytes;
     std::vector<float> decoded;
@@ -31,8 +29,6 @@ struct Matrix {
             auto* p = bytes.data() + i * stride;
             auto* y = decoded.data() + i * 256;
             if (fmt == F::q8_0) {
-                // Eight packed 34-byte blocks. Alternate signs and scales across
-                // aligned and 2-byte-offset blocks, including negative codes.
                 for (int b = 0; b < 8; ++b) {
                     auto* block = p + 34*b;
                     block[0] = 0;
