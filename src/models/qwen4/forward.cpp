@@ -2724,7 +2724,6 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
 
     const nn::MoE moe{lw.moe.experts, lw.moe.router_w, nullptr, &cfg_.facts,
                       &cfg_.profile.precision.paths, shape};
-    // The scratch measurement must see the same staged planes as execution.
     const auto* cache_ptr = use_spill_moe
         ? weights_->spill_moe->prefill_cache(lw.moe.spill_index)
         : (cache.is_backed() ? &cache : nullptr);

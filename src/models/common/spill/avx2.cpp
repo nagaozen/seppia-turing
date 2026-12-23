@@ -310,8 +310,6 @@ inline __m256 eval_gated_vec(__m256 g_raw, __m256 u_raw, bool is_softcap, float 
 
 inline float round_bf16_scalar(float x) noexcept { return bf16_to_f32(f32_to_bf16(x)); }
 
-// Unpack eight consecutive GGUF values into registers. Reuse them across
-// tokens routed to this expert without expanding a weight plane in RAM.
 inline float packed_half(const uint8_t* p) noexcept {
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(p[0] | (p[1] << 8))));
 }

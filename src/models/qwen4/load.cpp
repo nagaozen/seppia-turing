@@ -2606,8 +2606,7 @@ void build_caches(Weights& w, const RuntimeConfig& cfg, const ModelConfig& model
         scfg.is_wddm = os::k_is_windows;
         scfg.use_l2_prefetch = true;
         scfg.use_vmm = cfg.kv_grow;
-        const char* selective = std::getenv("SEPPIA_SM75_GPU_PREFILL");
-        scfg.selective_prefill = selective && std::string_view(selective) == "1";
+        scfg.selective_prefill = env::flag("SEPPIA_SM75_GPU_PREFILL").value_or(false);
         std::vector<std::size_t> spill_layer_indices;
         int total_spilled_layers = 0;
         const auto e_cnt = static_cast<std::size_t>(experts);

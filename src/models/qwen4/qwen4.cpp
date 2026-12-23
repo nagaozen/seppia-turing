@@ -171,8 +171,6 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
             return lw.moe.experts.w13_layout == weights::ExpertLayout::s8tc_16x256 ||
                    lw.moe.experts.w2_layout == weights::ExpertLayout::s8tc_16x256;
         });
-    // OFF sticks for the engine lifetime. On Turing, packed GGUF MMA is
-    // selected per projection, so let nn::MoE report the actual dispatch.
     if (paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a || has_s8tc_moe) {
         ps.moe_mma.hit(true);
     } else if (cfg_.facts.cc() != 75) {

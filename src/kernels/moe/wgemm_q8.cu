@@ -1,5 +1,6 @@
 #include "core/check.h"
 #include "core/cuda_check.h"
+#include "core/os.h"
 #include "kernels/common/format_predicates.h"
 #include "kernels/common/pdl.cuh"
 #include "kernels/moe/wgemm_q8_formats.cuh"
@@ -41,16 +42,12 @@ static_assert(sm75_tile_bytes<ExpertFormat::q6_k>() == 24576);
 static_assert(sm75_tile_bytes<ExpertFormat::q8_0>() == 28672);
 
 constexpr bool sm75_format(ExpertFormat fmt) noexcept {
-    // Qwen4 converts mixed quantized gate/up pairs to packed Q8_0 at load time.
     return fmt == ExpertFormat::q5_k || fmt == ExpertFormat::q6_k || fmt == ExpertFormat::q8_0;
 }
 
 bool use_sm75_kquant(ExpertFormat fmt) noexcept {
     if (!sm75_format(fmt)) return false;
-    static const bool disabled = [] {
-        const char* v = std::getenv("SEPPIA_SM75_MOE_BF16");
-        return v && v[0] == '1' && v[1] == '\0';
-    }();
+    static const bool disabled = env::flag("SEPPIA_SM75_MOE_BF16").value_or(false);
     return !disabled;
 }
 
@@ -146,8 +143,6 @@ __device__ __forceinline__ void load_a_half_q8(uint32_t a_smem_addr, int slot, i
     }
 }
 
-// Q6_K uses two independently scaled 16-element groups in each Q8 block.
-// On Turing each group maps directly to two m8n8k16 instructions.
 template <int Half>
 __device__ __forceinline__ void q8_dot16_bias(int32_t (&t)[4], const uint32_t (&a)[4], uint32_t b) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
@@ -647,7 +642,6 @@ bool wgemm_q8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
         return false;
     }
     if (policy.cc == 75) {
-        // Account for the static shared tile header too.
         const int bytes = format == ExpertFormat::q8_0 ? sm75_tile_bytes<ExpertFormat::q8_0>()
                                                         : sm75_tile_bytes<ExpertFormat::q5_k>();
         return fast_smem_fits(policy, bytes + 4 * sizeof(int));

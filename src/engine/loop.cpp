@@ -1068,8 +1068,6 @@ Loop::SplitPlan Loop::plan_prefill_split(const ActiveReq& active_req,
     const int remaining_tokens =
         std::max(0, active_req.target_prefill_tokens - active_req.prefill_pos);
     int chunk = std::max(0, max_chunk_tokens);
-    // Without prefix reuse, a checkpoint boundary only forces another prefill pass.
-    // Keep explicit warmup and vision handling intact, and respect the scheduler budget.
     if (cfg_.cache_isolation == tier::CacheIsolation::off &&
         active_req.req->max_new_tokens > 0 && active_req.req->images.empty()) {
         const int count = std::min(chunk, remaining_tokens);

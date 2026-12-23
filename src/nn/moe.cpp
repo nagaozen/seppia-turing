@@ -1,6 +1,7 @@
 #include "nn/moe.h"
 
 #include "core/cuda_check.h"
+#include "core/os.h"
 #include "core/math.h"
 #include "core/perf.h"
 #include "kernels/dense/dense.h"
@@ -126,7 +127,8 @@ void dispatch_stage_with_misses(Ctx& c, const weights::Expert& experts, bool is_
         // Fence route construction and previous uses of this scratch arena.
         CUDA_CHECK(cudaEventRecord(pipe->consumed[0], c.stream));
         CUDA_CHECK(cudaStreamWaitEvent(producer, pipe->consumed[0], 0));
-        if (std::getenv("SEPPIA_SM75_AUDIT_SPILL"))
+        static const bool audit = env::flag("SEPPIA_SM75_AUDIT_SPILL").value_or(false);
+        if (audit)
             std::fprintf(stderr, "[sm75-overlap] batches=%d\n", batches);
     }
     for (int b = 0; b < batches; ++b) {
@@ -268,8 +270,7 @@ void run_prefill_stage(Ctx& c, const weights::Expert& experts, weights::ExpertFo
                 (fmt == weights::ExpertFormat::q5_k || fmt == weights::ExpertFormat::q6_k ||
                  fmt == weights::ExpertFormat::q8_0)) {
                 perf::state().moe_mma.hit(true);
-                // One record per logical projection, including any staged cache misses.
-                static const bool audit = std::getenv("SEPPIA_SM75_AUDIT_MOE") != nullptr;
+                static const bool audit = env::flag("SEPPIA_SM75_AUDIT_MOE").value_or(false);
                 if (audit) {
                     std::fprintf(stderr, "[sm75-moe] %s %s %d\n",
                                  is_gate_up ? "gate_up" : "down",

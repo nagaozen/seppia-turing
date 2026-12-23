@@ -807,8 +807,6 @@ void run_wgemm_bf16(const void* codes, const void* scales, const float* factors,
 
 }  // namespace
 
-// The SM75 build compiles gate/up, soft-capped gate/up and down separately.
-// Discard the other softcap specialization before instantiating its CUDA kernels.
 #if defined(SEPPIA_WGEMM_SPLIT)
 void wgemm_gate_up_softcap(const Expert&, const uint16_t*, int, const RouteWork&, uint16_t*,
                            cudaStream_t, const float2*);

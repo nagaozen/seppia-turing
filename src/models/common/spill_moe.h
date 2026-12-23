@@ -201,7 +201,6 @@ struct SpillMoeLayerDesc {
     kernels::Expert host_experts{};
     kernels::MoeShape shape{};
     bool is_host_unpinned = false;
-    // CUDA aliases for selective staging. CPU miss compute uses host_experts.
     const std::byte* mapped_w13 = nullptr;
     const std::byte* mapped_w2 = nullptr;
 };

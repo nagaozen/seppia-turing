@@ -1,29 +1,33 @@
 #pragma once
 
 #include "core/cuda_check.h"
+#include "core/os.h"
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
+#include <fstream>
+#include <iomanip>
+#include <locale>
 #include <cstring>
 #include <vector>
 
 namespace seppia::models::qwen4 {
 
-// Diagnostic only. The replay uses a single uncached slot and disables CUDA graphs.
 inline void trace_sm75_rows(const void* src, int rows, int cols, int start, int layer,
                             const char* stage, cudaStream_t stream) {
-    static const char* const path = std::getenv("SEPPIA_SM75_TRACE");
-    if (!path || !*path || rows <= 0 || cols <= 0) return;
+    static const auto path = env::str("SEPPIA_SM75_TRACE");
+    if (path.empty() || rows <= 0 || cols <= 0) return;
     cudaStreamCaptureStatus capture{};
     CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
     if (capture != cudaStreamCaptureStatusNone) return;
     std::vector<uint16_t> bits(static_cast<std::size_t>(rows) * cols);
     CUDA_CHECK(cudaMemcpyAsync(bits.data(), src, bits.size() * sizeof(uint16_t),
                                cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    auto* file = std::fopen(path, "a");
+    cuda::sync_download(stream);
+    std::ofstream file(os::path_from_utf8(path), std::ios::app);
+    file.imbue(std::locale::classic());
+    file << std::setprecision(9);
     if (!file) return;
     for (int r = 0; r < rows; ++r) {
         double sum = 0;
@@ -40,10 +44,9 @@ inline void trace_sm75_rows(const void* src, int rows, int cols, int start, int 
             sum += static_cast<double>(x) * x;
             if (std::abs(x) > peak) peak = std::abs(x);
         }
-        std::fprintf(file, "%d,%d,%s,%.9g,%.9g,%d\n", start + r, layer, stage,
-                     std::sqrt(sum / cols), static_cast<double>(peak), bad);
+        file << start + r << ',' << layer << ',' << stage << ',' << std::sqrt(sum / cols)
+             << ',' << peak << ',' << bad << '\n';
     }
-    std::fclose(file);
 }
 
 }  // namespace seppia::models::qwen4

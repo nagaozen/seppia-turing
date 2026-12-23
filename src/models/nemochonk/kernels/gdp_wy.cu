@@ -16,7 +16,6 @@
 
 namespace seppia::models::nemochonk::kernels_nc {
 #ifdef SEPPIA_GDP_RECURRENT_PREFILL
-// The linear decode path carries FP32 state between calls on the same stream.
 std::size_t gdp_prefill_wy_scratch_bytes(int, const GdpShape&) noexcept { return 0; }
 
 void gdp_prefill_wy(const void* qkv_bf16, const void* a_bf16, const void* b_bf16,

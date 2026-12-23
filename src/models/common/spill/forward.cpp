@@ -836,7 +836,8 @@ struct SpillMoe::Impl {
             cuda::sync_setup(prefill.stream);
             cuda::sync_setup(copy_stream.get());
 
-            if (cfg.selective_prefill && std::getenv("SEPPIA_SM75_AUDIT_SPILL")) {
+            static const bool audit = env::flag("SEPPIA_SM75_AUDIT_SPILL").value_or(false);
+            if (cfg.selective_prefill && audit) {
                 const auto delta = stat_cpu_misses.load(std::memory_order_relaxed) - prefill.cpu_before;
                 std::fprintf(stderr, "[sm75-selective] prompt=%d layers=%zu cpu_delta=%llu\n",
                              prefill.prompt_tokens, layers.size(), static_cast<unsigned long long>(delta));
@@ -941,7 +942,7 @@ struct SpillMoe::Impl {
             if ((any_sync_warm || any_tab_dirty) && prefill.stream != nullptr) {
                 upload_slot_tables_async(prefill.stream);
             }
-            if (cfg.selective_prefill && std::getenv("SEPPIA_SM75_AUDIT_SPILL")) {
+            if (cfg.selective_prefill && audit) {
                 const auto elapsed = std::chrono::steady_clock::now() - warm_start;
                 std::fprintf(stderr, "[sm75-warm] prompt=%d retain=%d bytes=%zu us=%lld\n",
                              prefill.prompt_tokens, int(retain_cache), warm_bytes,
@@ -1255,10 +1256,8 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
         impl.prefill_metadata = cuda::DeviceBuffer(bytes);
         // Selective prefill bypasses the full-layer banks, so their events
         // are available for alternating per-projection staging buffers.
-        const char* retain = std::getenv("SEPPIA_SM75_RETAIN_CACHE");
-        impl.retain_cache = retain && std::strcmp(retain, "1") == 0;
-        const char* overlap = std::getenv("SEPPIA_SM75_OVERLAP");
-        if (overlap && std::strcmp(overlap, "1") == 0) {
+        impl.retain_cache = env::flag("SEPPIA_SM75_RETAIN_CACHE").value_or(false);
+        if (env::flag("SEPPIA_SM75_OVERLAP").value_or(false)) {
             impl.pipeline.stream = impl.copy_stream.get();
             for (int b = 0; b < 2; ++b) {
                 impl.pipeline.ready[b] = impl.prefill.ready_ev[b].get();
@@ -1273,8 +1272,6 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
             auto& t = lr.prefill_view;
             t = cache::bind(base, d.shape.experts, lr.max_slots);
             base += cache::bytes(d.shape.experts, lr.max_slots);
-            // Seed only the private control/stat buffers. Attach the live LRU
-            // map and weight planes afterwards so prefill never reseeds them.
             cache::seed(t, setup_stream);
             t.expert_slot = static_cast<int32_t*>(impl.d_tab_all.data()) + lr.tab_offset;
             if (impl.pipeline.stream) t.pipeline = &impl.pipeline;
@@ -1585,7 +1582,7 @@ void SpillMoe::settle_accepted(int accepted_rows) {
     impl.window_active.store(false, std::memory_order_release);
     impl.check_server_error();
 
-    static const bool audit = std::getenv("SEPPIA_SM75_AUDIT_SPILL") != nullptr;
+    static const bool audit = env::flag("SEPPIA_SM75_AUDIT_SPILL").value_or(false);
     if (audit) {
         const auto count = impl.stat_cpu_misses.load(std::memory_order_relaxed);
         std::fprintf(stderr, "[sm75-spill] rows=%d cpu_misses=%llu workers=%d\n",
@@ -1666,8 +1663,6 @@ SpillMoe::PrefillGuard SpillMoe::begin_prefill(int prompt_tokens, std::size_t ne
         // GPU-only prefill shares the decode cache read-only. Keep the last
         // 128 routes for the existing decode warmup, without full-layer banks.
         auto& p = impl.prefill;
-        // A null route buffer disables record_pe128 and the post-prefill
-        // warm copies. Keep the live LRU and normal decode promotions.
         if (!impl.retain_cache)
             p.pe128_dev = cuda::DeviceBuffer(p.pe128_total_elems * sizeof(int32_t));
         p.pe128_tokens.assign(impl.layers.size(), 0);
