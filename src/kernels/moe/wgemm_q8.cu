@@ -28,15 +28,24 @@ struct WgemmQ8Args {
 
 // Only slot zero is used on SM75. Keep the existing activation offsets so the
 // same swizzle and scale loaders can be used for both pipeline depths.
-using Sm75Tile = WgemmQ8Cfg<32, ExpertFormat::q5_k>;
-constexpr int k_sm75_bytes = Sm75Tile::k_off_w + Sm75Tile::k_w_bytes;
-static_assert(k_sm75_bytes == 24576);
-static_assert(k_sm75_bytes == WgemmQ8Cfg<32, ExpertFormat::q6_k>::k_off_w +
-                                 WgemmQ8Cfg<32, ExpertFormat::q6_k>::k_w_bytes);
-static_assert(k_sm75_bytes >= 32 * 136 * sizeof(uint16_t));
+template <ExpertFormat F>
+constexpr int sm75_tile_bytes() noexcept {
+    using Tile = WgemmQ8Cfg<32, F>;
+    constexpr int bytes = Tile::k_off_w + Tile::k_w_bytes;
+    static_assert(bytes >= 32 * 136 * sizeof(uint16_t));
+    return bytes;
+}
+static_assert(sm75_tile_bytes<ExpertFormat::q5_k>() == 24576);
+static_assert(sm75_tile_bytes<ExpertFormat::q6_k>() == 24576);
+static_assert(sm75_tile_bytes<ExpertFormat::q8_0>() == 28672);
+
+constexpr bool sm75_format(ExpertFormat fmt) noexcept {
+    // Qwen4 converts mixed quantized gate/up pairs to packed Q8_0 at load time.
+    return fmt == ExpertFormat::q5_k || fmt == ExpertFormat::q6_k || fmt == ExpertFormat::q8_0;
+}
 
 bool use_sm75_kquant(ExpertFormat fmt) noexcept {
-    if (fmt != ExpertFormat::q5_k && fmt != ExpertFormat::q6_k) return false;
+    if (!sm75_format(fmt)) return false;
     static const bool disabled = [] {
         const char* v = std::getenv("SEPPIA_SM75_MOE_BF16");
         return v && v[0] == '1' && v[1] == '\0';
@@ -487,11 +496,11 @@ wgemm_q8_kernel(const WgemmQ8Args g) {
 template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, bool k_softcap, bool k_s8tc,
           bool k_nongated = false>
 void launch_wgemm_q8_tile(int tile_m, int grid, cudaStream_t stream, const WgemmQ8Args& g) {
-    if constexpr (k_fmt == ExpertFormat::q5_k || k_fmt == ExpertFormat::q6_k) {
+    if constexpr (sm75_format(k_fmt)) {
         if (g.turing) {
             launch_dyn_smem(
                 wgemm_q8_kernel<k_fmt, k_mode, k_split, 32, k_softcap, false, false, true>,
-                grid, k_sm75_bytes, stream, g);
+                grid, sm75_tile_bytes<k_fmt>(), stream, g);
             return;
         }
     }
@@ -638,7 +647,9 @@ bool wgemm_q8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
     }
     if (policy.cc == 75) {
         // Account for the static shared tile header too.
-        return fast_smem_fits(policy, k_sm75_bytes + 4 * sizeof(int));
+        const int bytes = format == ExpertFormat::q8_0 ? sm75_tile_bytes<ExpertFormat::q8_0>()
+                                                        : sm75_tile_bytes<ExpertFormat::q5_k>();
+        return fast_smem_fits(policy, bytes + 4 * sizeof(int));
     }
     const int max_tile_m = (format == ExpertFormat::q8_0) ? 32 : 64;
     return fast_smem_fits(policy, q8_smem_bytes(max_tile_m, format));
