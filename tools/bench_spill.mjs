@@ -1,4 +1,4 @@
-// Run sequentially so the two servers never compete for the 6 GiB GPU.
+// Run sequentially so the servers never compete for the 6 GiB GPU.
 import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -10,7 +10,8 @@ export function measure(dir, mode, log) {
     const plan = read(dir, 'plan.json');
     const { suite, rows } = read(dir, 'benchmark.json');
     const runs = rows.slice(1);
-    const splitMode = mode === 'split' || mode === 'overlap';
+    const larger = mode === 'larger' || mode === 'retain';
+    const splitMode = larger || mode === 'split' || mode === 'overlap';
     const expected = splitMode ? 'hybrid' : mode;
     if (plan.resolved_spill_mode !== expected || plan.fitted_ctx_tokens !== 2048 ||
         plan.resolved_kv_format !== 'int8' || /spill_mode_gpu_fallback|moe_prefill_bf16_fallback/.test(log))
@@ -36,6 +37,15 @@ export function measure(dir, mode, log) {
         throw Error('Baseline used CPU spill');
     const projections = [...log.matchAll(/\[sm75-moe\] (gate_up|down) (q5_k|q6_k|q8_0) 228\b/g)];
     const selective = [...log.matchAll(/\[sm75-selective\] prompt=(\d+) layers=(\d+) cpu_delta=(\d+)/g)];
+    const warmStats = [...log.matchAll(/\[sm75-warm\] prompt=(\d+) retain=(\d+) bytes=(\d+) us=(\d+)/g)];
+    if (larger && plan.cards[0].vram_floor_bytes !== 384 * 1048576)
+        throw Error('Expected 384 MiB VRAM reserve');
+    if (larger || warmStats.length) {
+        if (!splitMode || warmStats.map(m => m[1]).join(',') !== '47,228,228,228' ||
+            warmStats.some(m => +m[2] !== Number(mode === 'retain') ||
+                (mode === 'retain' && +m[3] !== 0)))
+            throw Error('Unexpected cache warmup policy');
+    }
     const pipeline = [...log.matchAll(/\[sm75-overlap\] batches=(\d+)/g)];
     if (mode !== 'overlap' && pipeline.length) throw Error('Overlap leaked into a control');
     if (splitMode) {
@@ -70,6 +80,10 @@ export function measure(dir, mode, log) {
     }
     return {
         dir, mode, ple: plan.resolved_ple_io, cacheMiB: Math.round(plan.cards[0].expert_vram_bytes / 1048576),
+        ...(warmStats.length ? {
+            warmMiB: median(warmStats.slice(1).map(m => +m[3] / 1048576)),
+            warmMs: median(warmStats.slice(1).map(m => +m[4] / 1000))
+        } : {}),
         firstMs: median(runs.map(r => r.firstTextMs)),
         decodeRate: median(runs.map(r => 127 / (r.elapsed - r.firstTextMs/1000))),
         medianRate: median(runs.map(r => 128 / r.elapsed)),
@@ -91,17 +105,21 @@ function difference(result, base) {
     return delta;
 }
 
-export function compare(script, model, out, includeSplit = false, overlapTrial = false) {
+export function compare(script, model, out, trial = '--bench-spill') {
     if (process.env.SEPPIA_SM75_MOE_BF16 === '1') throw Error('Unset SEPPIA_SM75_MOE_BF16 first');
     const results = [];
-    const modes = overlapTrial ? ['split', 'overlap'] :
-        includeSplit ? ['gpu', 'hybrid', 'split'] : ['gpu', 'hybrid'];
+    const modes = trial === '--bench-residency' ? ['split', 'larger', 'retain'] :
+        trial === '--bench-overlap' ? ['split', 'overlap'] :
+        trial === '--bench-split' ? ['gpu', 'hybrid', 'split'] : ['gpu', 'hybrid'];
     for (const mode of modes) {
-        const selective = mode === 'split' || mode === 'overlap';
+        const larger = mode === 'larger' || mode === 'retain';
+        const selective = larger || mode === 'split' || mode === 'overlap';
         console.log('Running', mode, 'copy-v2 on a fresh server. Output follows after shutdown.');
         const child = spawnSync(process.execPath, [script, model, '--bench-no-cache'], {
             encoding: 'utf8', maxBuffer: 32*1024*1024,
             env: { ...process.env, SEPPIA_SM75_BENCH_SPILL: selective ? 'hybrid' : mode,
+                   SEPPIA_SM75_BENCH_LARGER: larger ? '1' : '0',
+                   SEPPIA_SM75_RETAIN_CACHE: mode === 'retain' ? '1' : '0',
                    SEPPIA_SM75_OVERLAP: mode === 'overlap' ? '1' : '0',
                    SEPPIA_SM75_GPU_PREFILL: selective ? '1' : '0',
                    SEPPIA_SM75_AUDIT_MOE: '1', SEPPIA_SM75_AUDIT_SPILL: '1' }
@@ -117,21 +135,33 @@ export function compare(script, model, out, includeSplit = false, overlapTrial =
     }
     if (results.some(r => r.ple !== results[0].ple)) throw Error('PLE modes differ. No comparison.');
     const report = Object.fromEntries(results.map(r => [r.mode, r]));
-    const { gpu, hybrid, split, overlap } = report;
+    const { gpu, hybrid, split, overlap, larger, retain } = report;
+    if (larger) {
+        if (larger.cacheMiB <= split.cacheMiB || retain.cacheMiB !== larger.cacheMiB)
+            throw Error('Expected a larger, matched expert cache in both experimental arms');
+        report.largerVsSplitPercent = difference(larger, split);
+        report.retainVsLargerPercent = difference(retain, larger);
+        report.retainVsSplitPercent = difference(retain, split);
+    }
     if (gpu) report.deltaPercent = difference(hybrid, gpu);
     if (split && gpu) {
         report.splitVsGpuPercent = difference(split, gpu);
         report.splitVsHybridPercent = difference(split, hybrid);
     }
     if (overlap) report.overlapVsSplitPercent = difference(overlap, split);
-    const candidate = overlap ?? split;
-    if (candidate) report.targets = { firstMsAtMost2440: candidate.firstMs <= 2440,
-                                      decodeAtLeast16_74: candidate.decodeRate >= 16.74 };
+    const targets = r => ({ firstMsAtMost2440: r.firstMs <= 2440, decodeAtLeast16_74: r.decodeRate >= 16.74 });
+    if (larger) report.targets = { split: targets(split), larger: targets(larger), retain: targets(retain) };
+    else if (split) report.targets = targets(overlap ?? split);
     writeFileSync(join(out,'comparison.json'), JSON.stringify(report, null, 2));
     console.table(results.map(({dir, ...r}) => Object.fromEntries(Object.entries(r).map(([k,v]) =>
         [k, typeof v === 'number' ? +v.toFixed(2) : v]))));
     if (gpu) console.log('Hybrid vs GPU, % (lower firstMs is better):', report.deltaPercent);
-    if (overlap) {
+    if (larger) {
+        console.log('Larger vs split, %:', report.largerVsSplitPercent);
+        console.log('Retain vs larger, %:', report.retainVsLargerPercent);
+        console.log('Retain vs split, %:', report.retainVsSplitPercent);
+        console.table(report.targets);
+    } else if (overlap) {
         console.log('Overlap vs split, %:', report.overlapVsSplitPercent);
         console.log('Overlap targets:', report.targets);
     } else if (split) {

@@ -14,8 +14,8 @@ function fail(message) {
     console.error(message);
     process.exit(1);
 }
-if (!model || (mode && !childRun && !['--plan-only', '--bench-spill', '--bench-split', '--bench-overlap', '--serve-overlap', '--serve-split', '--serve-hybrid', '--bench', '--bench-256', '--bench-no-cache', '--bench-native', '--serve-no-cache', '--bench-bf16', '--diagnose', '--isolate', '--boundary'].includes(mode)) || extra.length !== (childRun ? 1 : 0)) {
-    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench-spill|--bench-split|--bench-overlap|--serve-overlap|--serve-split|--serve-hybrid|--bench|--bench-256|--bench-no-cache|--bench-native|--serve-no-cache|--bench-bf16|--diagnose|--isolate|--boundary]');
+if (!model || (mode && !childRun && !['--plan-only', '--bench-spill', '--bench-split', '--bench-residency', '--serve-larger', '--serve-retain', '--bench-overlap', '--serve-overlap', '--serve-split', '--serve-hybrid', '--bench', '--bench-256', '--bench-no-cache', '--bench-native', '--serve-no-cache', '--bench-bf16', '--diagnose', '--isolate', '--boundary'].includes(mode)) || extra.length !== (childRun ? 1 : 0)) {
+    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench-spill|--bench-split|--bench-residency|--serve-larger|--serve-retain|--bench-overlap|--serve-overlap|--serve-split|--serve-hybrid|--bench|--bench-256|--bench-no-cache|--bench-native|--serve-no-cache|--bench-bf16|--diagnose|--isolate|--boundary]');
 }
 const path = resolve(model.trim().replace(/^"(.*)"$/, '$1'));
 if (!existsSync(exe)) fail('Build the CLI first with node tools/build_sm75.mjs');
@@ -59,9 +59,9 @@ if (mode === '--bench-native') {
 const out = childRun ? join(extra[0], chunk || mode.slice(9)) : mkdtempSync(join(dir, 'qwen4-'));
 if (childRun) mkdirSync(out);
 console.log('Run directory:', out);
-if (mode === '--bench-spill' || mode === '--bench-split' || mode === '--bench-overlap') {
+if (mode === '--bench-spill' || mode === '--bench-split' || mode === '--bench-overlap' || mode === '--bench-residency') {
     const { compare } = await import('./bench_spill.mjs');
-    compare(fileURLToPath(import.meta.url), path, out, mode === '--bench-split', mode === '--bench-overlap');
+    compare(fileURLToPath(import.meta.url), path, out, mode);
     process.exit(0);
 }
 if (mode === '--diagnose' || mode === '--isolate') {
@@ -79,8 +79,11 @@ if (mode === '--diagnose' || mode === '--isolate') {
     console.log(isolate ? 'Isolation:' : 'Diagnosis:', JSON.stringify(results));
     process.exit(Object.values(results).every(r => r.passed) ? 0 : 2);
 }
-const split = mode === '--serve-split' || mode === '--serve-overlap';
+const larger = mode === '--serve-larger' || mode === '--serve-retain' ||
+    (mode === '--bench-no-cache' && process.env.SEPPIA_SM75_BENCH_LARGER === '1');
+const split = (larger && mode !== '--bench-no-cache') || mode === '--serve-split' || mode === '--serve-overlap';
 const serve = mode === '--serve-no-cache' || mode === '--serve-hybrid' || split;
+if (serve) process.env.SEPPIA_SM75_RETAIN_CACHE = mode === '--serve-retain' ? '1' : '0';
 if (serve) process.env.SEPPIA_SM75_OVERLAP = mode === '--serve-overlap' ? '1' : '0';
 if (serve) process.env.SEPPIA_SM75_GPU_PREFILL = split ? '1' : '0';
 const noCache = mode === '--bench-no-cache' || serve;
@@ -90,6 +93,7 @@ const flags = [path, '--ctx', '2048', '--prefill-chunk', chunk || (mode === '--b
     '--vram-budget', 'auto', '--moe-host-budget', 'auto', '--spill-mode', spill,
     '--embed-host', 'on', '--quant', mode?.endsWith('-bf16') ? 'kv=bf16' : 'kv=int8', '--kv-host-budget', 'off',
     '--kv-disk', 'off', '--drafter', 'none', '--no-vision', '--no-cuda-graphs'];
+if (larger) flags.push('--vram-reserve', '384M');
 if (noCache) flags.push('--cache-isolation', 'off');
 writeFileSync(join(out, 'flags.json'), JSON.stringify(flags, null, 2));
 

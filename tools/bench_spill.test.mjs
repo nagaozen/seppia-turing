@@ -61,3 +61,21 @@ test('overlap requires both banks on every projection, including warmup', t => {
     assert.throws(() => measure(dir, 'overlap', log), /double-buffered/);
     assert.throws(() => measure(dir, 'overlap', both.replace('batches=8', 'batches=1')), /double-buffered/);
 });
+
+test('cache trials verify reserve, warmup policy and copied bytes', t => {
+    const { dir, log } = fixture(t);
+    const stats = [47, 228, 228, 228].map(prompt =>
+        '[sm75-warm] prompt=' + prompt + ' retain=0 bytes=1048576 us=2300').join('\n');
+    const warm = log + '\n' + stats;
+    assert.throws(() => measure(dir, 'larger', warm), /reserve/);
+    writeFileSync(join(dir, 'plan.json'), JSON.stringify({
+        resolved_spill_mode: 'hybrid', resolved_ple_io: 'mmap', fitted_ctx_tokens: 2048,
+        resolved_kv_format: 'int8', cards: [{ expert_vram_bytes: 1711 * 1048576, vram_floor_bytes: 384 * 1048576 }]
+    }));
+    assert.equal(measure(dir, 'larger', warm).warmMs, 2.3);
+    assert.equal(measure(dir, 'larger', warm).warmMiB, 1);
+    assert.throws(() => measure(dir, 'retain', warm), /warmup policy/);
+    const retain = warm.replaceAll('retain=0', 'retain=1');
+    assert.throws(() => measure(dir, 'retain', retain), /warmup policy/);
+    assert.equal(measure(dir, 'retain', retain.replaceAll('bytes=1048576', 'bytes=0')).warmMiB, 0);
+});
