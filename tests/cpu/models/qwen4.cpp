@@ -1345,23 +1345,30 @@ void test_qwen4_mtp_window_and_batch_keys() {
     q8_split.format = weights::DenseFormat::q8_0;
     q8_split.layout = weights::DenseLayout::row_major;
     SEPPIA_TEST_CHECK(kernels::supports_q8_tc_gemm_shape(q8_split, sm86));
-    SEPPIA_TEST_CHECK(!kernels::supports_q8_tc_gemm_shape(q8_split, sm75));
+    SEPPIA_TEST_CHECK(kernels::supports_q8_tc_gemm_shape(q8_split, sm75));
+    gpu::Facts sm70 = sm75;
+    sm70.cc_minor = 0;
+    SEPPIA_TEST_CHECK(!kernels::supports_q8_tc_gemm_shape(q8_split, sm70));
 
     weights::Dense q8_raw = q8_split;
     q8_raw.scales = nullptr;
     SEPPIA_TEST_CHECK(kernels::supports_q8_tc_gemm_shape(q8_raw, sm86));
+    SEPPIA_TEST_CHECK(kernels::supports_q8_tc_gemm_shape(q8_raw, sm75));
 
     weights::Dense q8_raw_bad_align = q8_raw;
     q8_raw_bad_align.data = dummy_data + 2;
     SEPPIA_TEST_CHECK(!kernels::supports_q8_tc_gemm_shape(q8_raw_bad_align, sm86));
+    SEPPIA_TEST_CHECK(!kernels::supports_q8_tc_gemm_shape(q8_raw_bad_align, sm75));
 
     weights::Dense q8_bad_align = q8_split;
     q8_bad_align.data = dummy_data + 1;
     SEPPIA_TEST_CHECK(!kernels::supports_q8_tc_gemm_shape(q8_bad_align, sm86));
+    SEPPIA_TEST_CHECK(!kernels::supports_q8_tc_gemm_shape(q8_bad_align, sm75));
 
     weights::Dense q8_bad_cols = q8_split;
     q8_bad_cols.cols = 288;
     SEPPIA_TEST_CHECK(!kernels::supports_q8_tc_gemm_shape(q8_bad_cols, sm86));
+    SEPPIA_TEST_CHECK(!kernels::supports_q8_tc_gemm_shape(q8_bad_cols, sm75));
 
     SEPPIA_TEST_CHECK(kernels::wgemm_q8_supported_shape(
         kernels::ExpertFormat::q6_k, kernels::GateUpLayout::interleaved, true, 17, 512, 2048));
