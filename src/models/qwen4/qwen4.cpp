@@ -171,8 +171,13 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
             return lw.moe.experts.w13_layout == weights::ExpertLayout::s8tc_16x256 ||
                    lw.moe.experts.w2_layout == weights::ExpertLayout::s8tc_16x256;
         });
-    ps.moe_mma.hit(paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a || has_s8tc_moe,
-                   "bf16 dequant MMA", false);
+    // OFF sticks for the engine lifetime. On Turing, packed GGUF MMA is
+    // selected per projection, so let nn::MoE report the actual dispatch.
+    if (paths.moe_mma == gpu::MoeMmaPath::block_scaled_120a || has_s8tc_moe) {
+        ps.moe_mma.hit(true);
+    } else if (cfg_.facts.cc() != 75) {
+        ps.moe_mma.hit(false, "bf16 dequant MMA", false);
+    }
     if (weights_->exl3_lru_disabled) {
         ps.note("exl3_no_lru", "EXL3 experts bypass GPU LRU cache and run resident/mapped");
     }
