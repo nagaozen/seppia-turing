@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 namespace seppia::kernels::moe {
@@ -22,7 +23,26 @@ struct WgemmQ8Args {
     int hidden = 0;
     int inter = 0;
     int k = 0;
+    bool turing = false;
 };
+
+// Only slot zero is used on SM75. Keep the existing activation offsets so the
+// same swizzle and scale loaders can be used for both pipeline depths.
+using Sm75Tile = WgemmQ8Cfg<32, ExpertFormat::q5_k>;
+constexpr int k_sm75_bytes = Sm75Tile::k_off_w + Sm75Tile::k_w_bytes;
+static_assert(k_sm75_bytes == 24576);
+static_assert(k_sm75_bytes == WgemmQ8Cfg<32, ExpertFormat::q6_k>::k_off_w +
+                                 WgemmQ8Cfg<32, ExpertFormat::q6_k>::k_w_bytes);
+static_assert(k_sm75_bytes >= 32 * 136 * sizeof(uint16_t));
+
+bool use_sm75_kquant(ExpertFormat fmt) noexcept {
+    if (fmt != ExpertFormat::q5_k && fmt != ExpertFormat::q6_k) return false;
+    static const bool disabled = [] {
+        const char* v = std::getenv("SEPPIA_SM75_MOE_BF16");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return !disabled;
+}
 
 template <ExpertFormat k_fmt>
 constexpr int smem_for_tile(int tile_m) noexcept {
@@ -116,6 +136,19 @@ __device__ __forceinline__ void load_a_half_q8(uint32_t a_smem_addr, int slot, i
     }
 }
 
+// Q6_K uses two independently scaled 16-element groups in each Q8 block.
+// On Turing each group maps directly to two m8n8k16 instructions.
+template <int Half>
+__device__ __forceinline__ void q8_dot16_bias(int32_t (&t)[4], const uint32_t (&a)[4], uint32_t b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    t[0] = t[1] = t[2] = t[3] = 0x4B400000;
+    ::seppia::kernels::sm75_s8(t[0], t[1], a[2 * Half], b);
+    ::seppia::kernels::sm75_s8(t[2], t[3], a[2 * Half + 1], b);
+#else
+    mma_m16n8k32_s8_bias(t, a, Half == 0 ? b : 0u, Half == 1 ? b : 0u);
+#endif
+}
+
 template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, int k_mt,
           bool k_s8tc = false>
 __device__ __forceinline__ void run_q8_stage(const unsigned char* ws, uint32_t a_stage,
@@ -178,7 +211,7 @@ __device__ __forceinline__ void run_q8_stage(const unsigned char* ws, uint32_t a
                     const float sa0 = __shfl_sync(0xFFFFFFFFu, s0_a, src_lane);
                     const float sa1 = __shfl_sync(0xFFFFFFFFu, s1_a, src_lane);
                     int32_t t[4];
-                    mma_m16n8k32_s8_bias(t, ac, b0[nt], 0u);
+                    q8_dot16_bias<0>(t, ac, b0[nt]);
                     acc[mt][nt][0] =
                         fmaf(__uint_as_float(static_cast<uint32_t>(t[0])) - 12582912.0f,
                              sa0 * ar0x, acc[mt][nt][0]);
@@ -193,7 +226,7 @@ __device__ __forceinline__ void run_q8_stage(const unsigned char* ws, uint32_t a
                              sa1 * ar8x, acc[mt][nt][3]);
                     const float sb0 = __shfl_sync(0xFFFFFFFFu, s0_b, src_lane);
                     const float sb1 = __shfl_sync(0xFFFFFFFFu, s1_b, src_lane);
-                    mma_m16n8k32_s8_bias(t, ac, 0u, b1[nt]);
+                    q8_dot16_bias<1>(t, ac, b1[nt]);
                     acc[mt][nt][0] =
                         fmaf(__uint_as_float(static_cast<uint32_t>(t[0])) - 12582912.0f,
                              sb0 * ar0x, acc[mt][nt][0]);
@@ -281,7 +314,7 @@ __device__ __forceinline__ void run_q8_stage(const unsigned char* ws, uint32_t a
 }
 
 template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, int k_mt,
-          bool k_s8tc = false>
+          bool k_s8tc, bool k_single>
 __device__ __forceinline__ void wgemm_q8_kloop(unsigned char* smem, int tid, int warp, int lane,
                                                int c, int n_ks, const uint8_t* wbase0,
                                                int w_half_bytes, int row_bytes,
@@ -293,6 +326,23 @@ __device__ __forceinline__ void wgemm_q8_kloop(unsigned char* smem, int tid, int
     const uint32_t a_smem_addr = smem_addr(smem);
     unsigned char* w_smem = smem + C::k_off_w;
     const auto* ads_smem = reinterpret_cast<const float2*>(smem + C::k_off_ads);
+    if constexpr (k_single) {
+        static_assert(k_tm == 32 && !k_s8tc);
+        zero_acc(acc);
+#pragma unroll 1
+        for (int ks = 0; ks < n_ks; ++ks) {
+            // The previous group must finish reading before any warp overwrites it.
+            if (ks != 0) __syncthreads();
+            load_w_half_q8<k_fmt, false>(w_smem, 0u, tid, wbase0, eff_half, row_bytes, ks);
+            load_a_half_q8<k_tm, k_fmt>(a_smem_addr, 0, tid, asrc, asz_mask, dssrc, dssz);
+            cp_async_commit();
+            cp_async_wait<0>();
+            __syncthreads();
+            run_q8_stage<k_fmt, k_mode, k_split, k_tm, k_mt, false>(
+                w_smem, a_smem_addr, ads_smem, warp, lane, c, ks, acc);
+        }
+        return;  // The caller synchronizes before reusing smem for the epilogue.
+    }
     load_w_half_q8<k_fmt, k_s8tc>(w_smem, 0u, tid, wbase0, eff_half, row_bytes, 0);
     load_a_half_q8<k_tm, k_fmt>(a_smem_addr, 0, tid, asrc, asz_mask, dssrc, dssz);
     cp_async_commit();
@@ -320,7 +370,7 @@ __device__ __forceinline__ void wgemm_q8_kloop(unsigned char* smem, int tid, int
 }
 
 template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, int k_tm, bool k_softcap,
-          bool k_s8tc = false, bool k_nongated = false>
+          bool k_s8tc = false, bool k_nongated = false, bool k_single = false>
 __global__ void __launch_bounds__(k_nt, 2)
 wgemm_q8_kernel(const WgemmQ8Args g) {
     static_assert(!(k_split && k_nongated));
@@ -401,26 +451,26 @@ wgemm_q8_kernel(const WgemmQ8Args g) {
 
         switch (mact) {
             case 1:
-                wgemm_q8_kloop<k_fmt, k_mode, k_split, k_tm, 1, k_s8tc>(
+                wgemm_q8_kloop<k_fmt, k_mode, k_split, k_tm, 1, k_s8tc, k_single>(
                     smem, tid, warp, lane, c, n_ks, wbase0, w_half_bytes, row_bytes, asrc, asz_mask,
                     dssrc, dssz, acc);
                 break;
             case 2:
                 if constexpr (2 <= k_tm / 16) {
-                    wgemm_q8_kloop<k_fmt, k_mode, k_split, k_tm, 2, k_s8tc>(
+                    wgemm_q8_kloop<k_fmt, k_mode, k_split, k_tm, 2, k_s8tc, k_single>(
                         smem, tid, warp, lane, c, n_ks, wbase0, w_half_bytes, row_bytes, asrc,
                         asz_mask, dssrc, dssz, acc);
                 }
                 break;
             case 3:
                 if constexpr (3 <= k_tm / 16) {
-                    wgemm_q8_kloop<k_fmt, k_mode, k_split, k_tm, 3, k_s8tc>(
+                    wgemm_q8_kloop<k_fmt, k_mode, k_split, k_tm, 3, k_s8tc, k_single>(
                         smem, tid, warp, lane, c, n_ks, wbase0, w_half_bytes, row_bytes, asrc,
                         asz_mask, dssrc, dssz, acc);
                 }
                 break;
             default:
-                wgemm_q8_kloop<k_fmt, k_mode, k_split, k_tm, k_tm / 16, k_s8tc>(
+                wgemm_q8_kloop<k_fmt, k_mode, k_split, k_tm, k_tm / 16, k_s8tc, k_single>(
                     smem, tid, warp, lane, c, n_ks, wbase0, w_half_bytes, row_bytes, asrc, asz_mask,
                     dssrc, dssz, acc);
                 break;
@@ -437,6 +487,14 @@ wgemm_q8_kernel(const WgemmQ8Args g) {
 template <ExpertFormat k_fmt, WgemmMode k_mode, bool k_split, bool k_softcap, bool k_s8tc,
           bool k_nongated = false>
 void launch_wgemm_q8_tile(int tile_m, int grid, cudaStream_t stream, const WgemmQ8Args& g) {
+    if constexpr (k_fmt == ExpertFormat::q5_k || k_fmt == ExpertFormat::q6_k) {
+        if (g.turing) {
+            launch_dyn_smem(
+                wgemm_q8_kernel<k_fmt, k_mode, k_split, 32, k_softcap, false, false, true>,
+                grid, k_sm75_bytes, stream, g);
+            return;
+        }
+    }
     if constexpr (k_fmt == ExpertFormat::q8_0 || (k_fmt == ExpertFormat::q3_k && k_s8tc) ||
                   (k_softcap && !k_s8tc)) {
         (void)tile_m;
@@ -510,7 +568,7 @@ void run_wgemm_q8(const void* codes, ExpertFormat fmt, GateUpLayout layout,
     const int tile_m = (tr == 32 || fmt == ExpertFormat::q8_0) ? 32 : 64;
     const WgemmQ8Args g{static_cast<const uint8_t*>(codes), a_i8,
                         reinterpret_cast<const float2*>(a_ds), work, out_bf16, s.hidden, s.inter,
-                        k};
+                        k, policy.cc == 75};
     const bool is_s8tc = exp_layout == ExpertLayout::s8tc_16x256;
 
     switch (fmt) {
@@ -571,12 +629,16 @@ void run_wgemm_q8(const void* codes, ExpertFormat fmt, GateUpLayout layout,
 
 bool wgemm_q8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
                         const LaunchPolicy& policy, const Shape& shape) noexcept {
-    if (policy.cc < 80) return false;
+    if (policy.cc < 80 && (policy.cc != 75 || !use_sm75_kquant(format))) return false;
     if (is_up && !is_supported_moe_act_layout(layout, shape.act)) return false;
     const int k = is_up ? shape.hidden : shape.inter;
     const int n = is_up ? w13_rows(layout, shape.inter) : shape.hidden;
     if (!wgemm_q8_supported_shape(format, layout, is_up, 1, n, k, shape.act == MoeAct::swiglu)) {
         return false;
+    }
+    if (policy.cc == 75) {
+        // Account for the static shared tile header too.
+        return fast_smem_fits(policy, k_sm75_bytes + 4 * sizeof(int));
     }
     const int max_tile_m = (format == ExpertFormat::q8_0) ? 32 : 64;
     return fast_smem_fits(policy, q8_smem_bytes(max_tile_m, format));
