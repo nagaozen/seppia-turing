@@ -37,6 +37,15 @@ __device__ __forceinline__ uint32_t f16x2_e4m3_to_bf16x2(uint32_t h) {
     const uint32_t bias = (m << 3) - m;
     return sign | (((mag >> 3) & 0x0FFF0FFFu) + bias);
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+__device__ __forceinline__ uint32_t sm75_e4m3_to_bf16(uint32_t byte) {
+    const uint32_t sign = (byte & 0x80u) << 8;
+    const uint32_t magnitude = byte & 0x7fu;
+    const uint32_t normal = (magnitude << 4) + (120u << 7);
+    const uint32_t tiny = __float_as_uint(static_cast<float>(magnitude) * (1.0f / 512.0f)) >> 16;
+    return sign | (magnitude == 127u ? 0x7fc0u : (magnitude < 8u ? tiny : normal));
+}
+#endif
 
 __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t u) {
 #if SEPPIA_HAS_BLACKWELL_FP8_BF16_CVT
@@ -46,6 +55,8 @@ __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t u) {
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
     // Plain sm_120 fallback keeps 72-reg moe_down_16_4wred_kernel at 0 spills.
     return f16x2_e4m3_to_bf16x2(e4m3x2_to_f16x2(u));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    return sm75_e4m3_to_bf16(u) | (sm75_e4m3_to_bf16(u >> 8) << 16);
 #else
     // Bit-places E4M3 fields into BF16 (2^-120 scaled, subnormals preserved); FMA by 2^120 (+ -0.0) is exact; >448 promotes E4M3 0x7F/0xFF to qNaN.
     uint32_t r;
