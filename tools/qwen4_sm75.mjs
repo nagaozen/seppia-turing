@@ -14,8 +14,8 @@ function fail(message) {
     console.error(message);
     process.exit(1);
 }
-if (!model || (mode && !childRun && !['--plan-only', '--bench', '--bench-256', '--bench-no-cache', '--bench-bf16', '--diagnose', '--isolate', '--boundary'].includes(mode)) || extra.length !== (childRun ? 1 : 0)) {
-    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench|--bench-256|--bench-no-cache|--bench-bf16|--diagnose|--isolate|--boundary]');
+if (!model || (mode && !childRun && !['--plan-only', '--bench', '--bench-256', '--bench-no-cache', '--serve-no-cache', '--bench-bf16', '--diagnose', '--isolate', '--boundary'].includes(mode)) || extra.length !== (childRun ? 1 : 0)) {
+    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench|--bench-256|--bench-no-cache|--serve-no-cache|--bench-bf16|--diagnose|--isolate|--boundary]');
 }
 const path = resolve(model.trim().replace(/^"(.*)"$/, '$1'));
 if (!existsSync(exe)) fail('Build the CLI first with node tools/build_sm75.mjs');
@@ -40,11 +40,12 @@ if (mode === '--diagnose' || mode === '--isolate') {
     console.log(isolate ? 'Isolation:' : 'Diagnosis:', JSON.stringify(results));
     process.exit(Object.values(results).every(r => r.passed) ? 0 : 2);
 }
-const flags = [path, '--ctx', '2048', '--prefill-chunk', chunk || (mode === '--bench-256' || mode === '--bench-no-cache' ? '256' : '128'), '--max-batch', '1',
+const noCache = mode === '--bench-no-cache' || mode === '--serve-no-cache';
+const flags = [path, '--ctx', '2048', '--prefill-chunk', chunk || (mode === '--bench-256' || noCache ? '256' : '128'), '--max-batch', '1',
     '--vram-budget', 'auto', '--moe-host-budget', 'auto', '--spill-mode', 'auto',
     '--embed-host', 'on', '--quant', mode?.endsWith('-bf16') ? 'kv=bf16' : 'kv=int8', '--kv-host-budget', 'off',
     '--kv-disk', 'off', '--drafter', 'none', '--no-vision', '--no-cuda-graphs'];
-if (mode === '--bench-no-cache') flags.push('--cache-isolation', 'off');
+if (noCache) flags.push('--cache-isolation', 'off');
 writeFileSync(join(out, 'flags.json'), JSON.stringify(flags, null, 2));
 
 function run(stage, args) {
@@ -81,6 +82,13 @@ for (const card of memory.cards) {
                 'MiB, estimated free:', mib(card.estimated_free_vram_bytes), 'MiB');
 }
 if (mode === '--plan-only') process.exit(0);
+
+if (mode === '--serve-no-cache') {
+    const server = spawnSync(exe, ['serve', ...flags, '--host', '127.0.0.1', '--port', '18075',
+        '--model-id', 'qwen4-sm75'], { stdio: 'inherit' });
+    if (server.error) fail(server.error.message);
+    process.exit(server.status ?? 1);
+}
 
 if (mode === '--boundary') {
     const { boundary } = await import('./sm75_boundary.mjs');
