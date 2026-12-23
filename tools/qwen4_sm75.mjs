@@ -14,14 +14,39 @@ function fail(message) {
     console.error(message);
     process.exit(1);
 }
-if (!model || (mode && !childRun && !['--plan-only', '--bench', '--bench-256', '--bench-no-cache', '--serve-no-cache', '--bench-bf16', '--diagnose', '--isolate', '--boundary'].includes(mode)) || extra.length !== (childRun ? 1 : 0)) {
-    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench|--bench-256|--bench-no-cache|--serve-no-cache|--bench-bf16|--diagnose|--isolate|--boundary]');
+if (!model || (mode && !childRun && !['--plan-only', '--bench', '--bench-256', '--bench-no-cache', '--bench-native', '--serve-no-cache', '--bench-bf16', '--diagnose', '--isolate', '--boundary'].includes(mode)) || extra.length !== (childRun ? 1 : 0)) {
+    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench|--bench-256|--bench-no-cache|--bench-native|--serve-no-cache|--bench-bf16|--diagnose|--isolate|--boundary]');
 }
 const path = resolve(model.trim().replace(/^"(.*)"$/, '$1'));
 if (!existsSync(exe)) fail('Build the CLI first with node tools/build_sm75.mjs');
 if (!model.trim() || !existsSync(path)) fail('Checkpoint not found: ' + path);
 if (/\.basalt$/i.test(path)) fail('Use the original GGUF or Safetensors directory.');
 mkdirSync(dir, { recursive: true });
+if (mode === '--bench-native') {
+    if (process.env.SEPPIA_SM75_MOE_BF16 === '1') fail('Unset SEPPIA_SM75_MOE_BF16 first.');
+    console.log('Auditing the no-cache copy-v2 benchmark. Output follows after server shutdown.');
+    const child = spawnSync(process.execPath, [fileURLToPath(import.meta.url), path, '--bench-no-cache'],
+        { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
+          env: { ...process.env, SEPPIA_SM75_AUDIT_MOE: '1' } });
+    if (child.error) fail(child.error.message);
+    const log = child.stdout + '\n' + child.stderr;
+    const records = [...log.matchAll(/\[sm75-moe\] (gate_up|down) (q5_k|q6_k) (\d+)/g)];
+    console.log(log.replace(/\[sm75-moe\] (gate_up|down) (q5_k|q6_k) \d+\r?\n/g, '').trim());
+    if (child.status !== 0) fail('Benchmark failed. Inspect the run directory above.');
+    if (log.includes('moe_prefill_bf16_fallback')) fail('BF16 MoE prefill fallback detected.');
+    // Exclude the 47-token warmup. Each measured prompt fits one 256-token chunk.
+    const measured = records.filter(r => r[3] === '228');
+    for (const side of ['gate_up', 'down']) {
+        const rows = measured.filter(r => r[1] === side);
+        const q5 = rows.filter(r => r[2] === 'q5_k').length;
+        console.log(side, 'Q5_K', q5, 'Q6_K', rows.length - q5);
+        if (rows.length !== 3 * 40) fail('Expected 120 native ' + side + ' projections. Check model and build.');
+    }
+    if (!['q5_k', 'q6_k'].every(fmt => measured.some(r => r[2] === fmt)))
+        fail('Expected the mixed Q5_K/Q6_K checkpoint.');
+    console.log('PASS 240 native SM75 projections across three measured requests.');
+    process.exit(0);
+}
 const out = childRun ? join(extra[0], chunk || mode.slice(9)) : mkdtempSync(join(dir, 'qwen4-'));
 if (childRun) mkdirSync(out);
 console.log('Run directory:', out);

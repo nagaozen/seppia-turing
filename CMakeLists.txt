@@ -562,6 +562,8 @@ if(SEPPIA_ENABLE_CUDA)
     src/kernels/moe/wgemm_q8.cu
   )
   if(CMAKE_CUDA_ARCHITECTURES MATCHES "(^|;)75(-(real|virtual))?(;|$)")
+    add_executable(sm75_kquant EXCLUDE_FROM_ALL tools/sm75_kquant.cpp)
+    target_link_libraries(sm75_kquant PRIVATE seppia_kernels_moe CUDA::cudart)
     # Bound peak ptxas memory without dropping any shapes or formats.
     set_property(SOURCE src/kernels/moe/wgemm.cu APPEND PROPERTY
                  COMPILE_DEFINITIONS SEPPIA_WGEMM_SPLIT=1)
