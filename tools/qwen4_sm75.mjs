@@ -14,8 +14,8 @@ function fail(message) {
     console.error(message);
     process.exit(1);
 }
-if (!model || (mode && !childRun && !['--plan-only', '--bench', '--bench-bf16', '--diagnose', '--isolate'].includes(mode)) || extra.length !== (childRun ? 1 : 0)) {
-    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench|--bench-bf16|--diagnose|--isolate]');
+if (!model || (mode && !childRun && !['--plan-only', '--bench', '--bench-bf16', '--diagnose', '--isolate', '--boundary'].includes(mode)) || extra.length !== (childRun ? 1 : 0)) {
+    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench|--bench-bf16|--diagnose|--isolate|--boundary]');
 }
 const path = resolve(model.trim().replace(/^"(.*)"$/, '$1'));
 if (!existsSync(exe)) fail('Build the CLI first with node tools/build_sm75.mjs');
@@ -80,6 +80,12 @@ for (const card of memory.cards) {
                 'MiB, estimated free:', mib(card.estimated_free_vram_bytes), 'MiB');
 }
 if (mode === '--plan-only') process.exit(0);
+
+if (mode === '--boundary') {
+    const { boundary } = await import('./sm75_boundary.mjs');
+    await boundary(exe, flags, out, run);
+    process.exit(0);
+}
 
 if (childRun || mode === '--bench' || mode === '--bench-bf16') {
     const { runLocal } = await import('./bench_sm75.mjs');

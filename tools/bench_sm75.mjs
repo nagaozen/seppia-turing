@@ -15,6 +15,7 @@ const paragraphs = [
 const targets = ['A quiet morning in the city.', ...paragraphs.map((_, i) =>
     [...paragraphs.slice(i), ...paragraphs.slice(0, i)].join(' '))];
 const prompts = targets.map(t => 'Copy the following passage exactly. Return only the passage, without quotes or commentary.\n\n' + t);
+export const librarianPrompt = prompts[2];
 const normalize = s => s.trim().replace(/\s+/g, ' ');
 
 function check(row, target) {
@@ -185,6 +186,7 @@ export async function runLocal(exe, flags, out, replay = false) {
             }).catch(() => null);
             if (res?.ok) {
                 if (!(await res.json()).data?.some(m => m.id === model)) throw Error('Port 18075 in use');
+                if (typeof replay === 'function') return await replay(base, model, key);
                 return await benchmark(base, model, out, key, replay);
             }
             if (res && res.status !== 503) throw Error('Model discovery HTTP ' + res.status);
