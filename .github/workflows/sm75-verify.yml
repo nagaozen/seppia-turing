@@ -1,0 +1,220 @@
+name: SM75 PR verification
+on:
+  push:
+    branches: [checks/sm75-2ff0240]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [cpu-asan, profile]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 2ff0240d876e798a8cf0a3992b47ec8e0a9fd079
+          persist-credentials: false
+      - if: matrix.check == 'profile'
+        run: python3 scripts/premerge_gate.py --mode lint
+      - if: matrix.check == 'cpu-asan'
+        env:
+          CC: clang-18
+          CXX: clang++-18
+          ASAN_OPTIONS: detect_leaks=1
+          CMAKE_BUILD_PARALLEL_LEVEL: 3
+          CTEST_PARALLEL_LEVEL: 1
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build clang-18 libstdc++-14-dev libsqlite3-0
+          cmake --workflow --preset cpu-asan
+  thread:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 2ff0240d876e798a8cf0a3992b47ec8e0a9fd079
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build g++-13 libsqlite3-0
+          sudo sysctl vm.mmap_rnd_bits=28
+          cmake --preset cpu-tsan -DCMAKE_CXX_COMPILER=g++-13
+          cmake --build --preset cpu-tsan --parallel 3
+          python3 scripts/premerge_gate.py --step ctest-cpu --build build/cpu-tsan
+          python3 scripts/premerge_gate.py --step ctest-mt --build build/cpu-tsan --repeat 5
+  linux-cuda:
+    name: Linux CUDA ${{ matrix.cuda_ver }} (${{ matrix.label }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cuda_tag: "cu128"
+            cuda_ver: "12.8"
+            cuda_pkg: "12-8"
+            label: "sm_75 CLI + strict spills"
+            cache_tag: "sm75"
+            archs: "75"
+            build_tests: "ON"
+            build_targets: "seppia test_kernels_sm75_kquant test_kernels_q8_tc_gemm"
+            spill_flag: "--strict-hot"
+          - cuda_tag: "cu134"
+            cuda_ver: "13.4"
+            cuda_pkg: "13-4"
+            label: "sm_86 seppia + strict spills"
+            cache_tag: "sm86"
+            archs: "86"
+            build_tests: "OFF"
+            build_targets: "seppia"
+            spill_flag: "--strict-hot"
+          - cuda_tag: "cu134"
+            cuda_ver: "13.4"
+            cuda_pkg: "13-4"
+            label: "sm_89 CLI + tests + strict spills"
+            cache_tag: "sm89"
+            archs: "89"
+            build_tests: "ON"
+            build_targets: ""
+            spill_flag: "--strict-hot"
+          - cuda_tag: "cu134"
+            cuda_ver: "13.4"
+            cuda_pkg: "13-4"
+            label: "sm_120 seppia + arch tests + strict spills"
+            cache_tag: "sm120"
+            archs: "120"
+            build_tests: "ON"
+            build_targets: "seppia test_nvfp4_mma_probe_120a test_kernels_attn_seal"
+            spill_flag: "--strict-hot"
+          - cuda_tag: "cu128"
+            cuda_ver: "12.8"
+            cuda_pkg: "12-8"
+            label: "sm_86 seppia + strict spills"
+            cache_tag: "sm86"
+            archs: "86"
+            build_tests: "OFF"
+            build_targets: "seppia"
+            spill_flag: "--strict-hot"
+          - cuda_tag: "cu128"
+            cuda_ver: "12.8"
+            cuda_pkg: "12-8"
+            label: "sm_89 CLI + tests + strict spills"
+            cache_tag: "sm89"
+            archs: "89"
+            build_tests: "ON"
+            build_targets: ""
+            spill_flag: "--strict-hot"
+          - cuda_tag: "cu128"
+            cuda_ver: "12.8"
+            cuda_pkg: "12-8"
+            label: "sm_120 seppia + arch tests + strict spills"
+            cache_tag: "sm120"
+            archs: "120"
+            build_tests: "ON"
+            build_targets: "seppia test_nvfp4_mma_probe_120a test_kernels_attn_seal"
+            spill_flag: "--strict-hot"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: 2ff0240d876e798a8cf0a3992b47ec8e0a9fd079
+          persist-credentials: false
+
+      - name: Install toolchain (g++-13, Ninja, ccache 4.10.2, CUDA ${{ matrix.cuda_ver }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=10 update
+          sudo apt-get -o Acquire::Retries=10 install -y software-properties-common ninja-build curl ca-certificates gnupg xz-utils libsqlite3-0
+          sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
+          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          for attempt in 1 2 3 4 5; do
+            sudo apt-get -o Acquire::Retries=10 update && sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
+              g++-13 gcc-13 \
+              "cuda-nvcc-${{ matrix.cuda_pkg }}" \
+              "cuda-cuobjdump-${{ matrix.cuda_pkg }}" \
+              "cuda-nvdisasm-${{ matrix.cuda_pkg }}" \
+              "cuda-cudart-dev-${{ matrix.cuda_pkg }}" \
+              "libcublas-dev-${{ matrix.cuda_pkg }}" && break
+            if [[ "${attempt}" -eq 5 ]]; then
+              echo "apt failed after 5 attempts" >&2
+              exit 1
+            fi
+            echo "apt attempt ${attempt} failed, retrying in 15s..." >&2
+            sleep 15
+          done
+          curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-linux-x86_64.tar.xz -o /tmp/ccache.tar.xz
+          tar -xf /tmp/ccache.tar.xz -C /tmp
+          sudo install -m 0755 /tmp/ccache-4.10.2-linux-x86_64/ccache /usr/local/bin/ccache
+          ccache --version
+          "/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvcc" --version
+          "/usr/local/cuda-${{ matrix.cuda_ver }}/bin/cuobjdump" --version
+          "/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvdisasm" --version
+          echo "/usr/local/cuda-${{ matrix.cuda_ver }}/bin" >> "$GITHUB_PATH"
+          echo "CC=gcc-13" >> "$GITHUB_ENV"
+          echo "CXX=g++-13" >> "$GITHUB_ENV"
+          echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
+          echo "CUDACXX=/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvcc" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
+          echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPRESSION=true" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime,locale" >> "$GITHUB_ENV"
+
+      - name: Restore ccache
+        id: ccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: cuda-compile-v2-linux-${{ matrix.cuda_tag }}-${{ matrix.cache_tag }}-${{ github.sha }}
+          restore-keys: |
+            cuda-compile-v2-linux-${{ matrix.cuda_tag }}-${{ matrix.cache_tag }}-
+
+      - name: Configure CMake (${{ matrix.archs }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          ccache -z
+          ccache --max-size=4G
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.archs }}" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DSEPPIA_WARNINGS_AS_ERRORS=ON \
+            -DSEPPIA_BUILD_TESTS=${{ matrix.build_tests }} \
+            -DSEPPIA_BUILD_CLI=ON
+
+      - name: Build targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${{ matrix.build_targets }}" ]]; then
+            cmake --build build --target ${{ matrix.build_targets }} --parallel 2
+          else
+            cmake --build build --parallel 2
+          fi
+          ccache -s
+
+      - name: Save ccache
+        if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: cuda-compile-v2-linux-${{ matrix.cuda_tag }}-${{ matrix.cache_tag }}-${{ github.sha }}
+
+      - name: Static SASS register spill check
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check_spills.py build ${{ matrix.spill_flag }} --json build/spills.json
+
+      - name: Check dead kernels
+        run: python3 scripts/check_dead_kernels.py --build build
