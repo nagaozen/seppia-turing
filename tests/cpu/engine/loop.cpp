@@ -1279,6 +1279,33 @@ void test_loop_disk_park_slot_state_stands_at_parked_length() {
     SEPPIA_TEST_EQ(misplaced.load(), 0);
 }
 
+void test_loop_no_cache_prefill() {
+    for (int budget : {128, 256}) {
+        models::BatchSpec spec{};
+        spec.branch_mode = models::BranchMode::checkpointed;
+        spec.page_tokens = 16;
+        spec.min_prefix_align_tokens = 16;
+        spec.max_slots = 4;
+        spec.recommended_max_slots = 4;
+        spec.max_kv_pages = 128;
+        spec.mapped_kv_pages = 128;
+        spec.checkpoint_slots = 2;
+        FakeBatchRuntime runtime(spec, 4096);
+        runtime.init_batch_pool({4, 128, 128, 2, 0});
+        engine::LoopConfig cfg{};
+        cfg.prefill_chunk_tokens = budget;
+        cfg.cache_isolation = tier::CacheIsolation::off;
+        engine::Loop loop(runtime, nullptr, nullptr, cfg);
+        std::vector<int32_t> ids(228, 100);
+        Prompt p{.ids = ids};
+        p.checkpoint_splits = {224, 0, 0, 0};
+        p.checkpoint_split_count = 1;
+        (void)loop.generate(p, 2, Sampling{}, {}, [](std::span<const int32_t>) { return true; });
+        SEPPIA_TEST_EQ(runtime.prefill_calls + runtime.prefill_batch_calls, budget == 256 ? 1 : 2);
+        loop.kv_pool().verify_invariants();
+    }
+}
+
 void test_loop_min_checkpoint_gate() {
     models::BatchSpec spec{};
     spec.branch_mode = models::BranchMode::checkpointed;
@@ -6714,6 +6741,7 @@ int main() {
         test_loop_dormant_constraint_and_idle_slot0_extend();
         test_loop_3tier_warm_bg_park_force_park_and_restart();
         test_loop_disk_park_slot_state_stands_at_parked_length();
+        test_loop_no_cache_prefill();
         test_loop_min_checkpoint_gate();
         test_loop_host_ram_demotion_and_no_periodic_thrash();
         test_batch_draft_overlap_cancel_safety();
