@@ -275,7 +275,13 @@ SpillModeDecision resolve_pre_spill_mode(const DeviceSnapshot& primary, const Ho
         return out;
     }
     std::string ineligible;
-    if (!fp.supports_cpu_miss_compute) {
+    if (fp.packed_cpu_miss_opt_in && req.spill_mode != SpillMode::hybrid) {
+        out.mode = SpillMode::gpu;
+        return out;
+    }
+    if (fp.packed_cpu_miss_opt_in && primary.facts.cc() != 75) {
+        ineligible = "packed CPU expert misses currently require SM75";
+    } else if (!fp.supports_cpu_miss_compute) {
         ineligible = "model MoE format does not support CPU-in-place miss compute";
     } else if (!host.supports_avx2) {
         ineligible = "host CPU lacks AVX2 support for hybrid spilled MoE";

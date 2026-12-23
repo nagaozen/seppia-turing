@@ -51,7 +51,7 @@ function run(stage, command, args, cwd = root) {
         process.exit(result.status || 1);
     }
     report('PASS ' + stage);
-    if (stage === 'doctor' || stage === 'kquant') report(lines.join('\n'));
+    if (stage === 'doctor' || stage === 'kquant' || stage === 'spill') report(lines.join('\n'));
 }
 
 function ensureMsvc() {
@@ -112,4 +112,9 @@ run('doctor', join(dir, process.platform === 'win32' ? 'seppia.exe' : 'seppia'),
 if (process.argv.includes('--check-kquant')) {
     run('kquant-build', 'cmake', ['--build', dir, '--target', 'sm75_kquant', '--parallel', '1']);
     run('kquant', join(dir, process.platform === 'win32' ? 'sm75_kquant.exe' : 'sm75_kquant'), []);
+}
+
+if (process.argv.includes('--check-spill')) {
+    run('spill-build', 'cmake', ['--build', dir, '--target', 'sm75_spill', '--parallel', '1']);
+    run('spill', join(dir, process.platform === 'win32' ? 'sm75_spill.exe' : 'sm75_spill'), []);
 }
