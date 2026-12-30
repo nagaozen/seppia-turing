@@ -88,9 +88,14 @@ test('retain comparison requires actual dispatch, same cache, workers and output
             resolved_spill_mode: 'hybrid', resolved_ple_io: 'mmap', fitted_ctx_tokens: 2048,
             resolved_kv_format: 'int8', cards: [{ expert_vram_bytes: mib * 1048576, vram_floor_bytes: 384 * 1048576 }]
         }));
-        const audit = [log, ...[47,228,228,228].map(n =>
-            '[sm75-warm] prompt=' + n + ' retain=1 bytes=0 us=5'),
-            ...['q5_k','q6_k'].map(f => '[sm75-avx2] weight=' + f + ' activation=' + mode)].join('\n');
+        const audit = ['qwen4: PLE io=mmap (14.31 GiB)',
+            '[sm75-selective] prompt=16 layers=40 cpu_delta=0',
+            '[sm75-warm] prompt=16 retain=1 bytes=0 us=1',
+            ...['q5_k','q6_k'].map(f => '[sm75-avx2] weight=' + f + ' activation=' + mode),
+            'seppia serve: ready model=sm75-test', log, ...[47,228,228,228].map(n =>
+            '[sm75-warm] prompt=' + n + ' retain=1 bytes=0 us=5')].join('\n');
+        assert.throws(() => measure(dir, mode, audit.replace('io=mmap', 'io=direct')), /runtime PLE/);
+        assert.throws(() => measure(dir, mode, audit.replace('seppia serve: ready', 'missing')), /warmup/);
         assert.throws(() => measure(dir, mode, audit.replace('q6_k activation=', 'other activation=')), /dispatch/);
         assert.throws(() => measure(dir, mode, audit.replace('workers=5', 'workers=4')), /workers/);
         return measure(dir, mode, audit);

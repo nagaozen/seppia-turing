@@ -93,6 +93,8 @@ const flags = [path, '--ctx', '2048', '--prefill-chunk', chunk || (mode === '--b
     '--vram-budget', 'auto', '--moe-host-budget', 'auto', '--spill-mode', spill,
     '--embed-host', 'on', '--quant', mode?.endsWith('-bf16') ? 'kv=bf16' : 'kv=int8', '--kv-host-budget', 'off',
     '--kv-disk', 'off', '--drafter', 'none', '--no-vision', '--no-cuda-graphs'];
+if (mode === '--bench-no-cache' && process.env.SEPPIA_SM75_BENCH_MMAP === '1')
+    flags.push('--ple-io', 'mmap');
 if (larger) flags.push('--vram-reserve', '384M');
 if (noCache) flags.push('--cache-isolation', 'off');
 writeFileSync(join(out, 'flags.json'), JSON.stringify(flags, null, 2));

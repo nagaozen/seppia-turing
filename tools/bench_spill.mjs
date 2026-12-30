@@ -23,8 +23,14 @@ export function measure(dir, arm, log) {
         r.usage.prompt_tokens_details?.cached_tokens > 0 || !(r.elapsed > 0) ||
         !(r.firstTextMs > 0 && r.firstTextMs < r.elapsed * 1000)))
         throw Error('Expected three valid uncached 228/128 requests in ' + dir);
-    const samples = [...log.matchAll(/\[sm75-spill\] rows=(\d+) cpu_misses=(\d+) workers=(\d+)/g)];
+    // Startup calibration can exercise both AVX2 formats and a synthetic prefill.
+    const ready = log.indexOf('seppia serve: ready model=');
+    const requests = ready < 0 ? log : log.slice(ready);
+    const samples = [...requests.matchAll(/\[sm75-spill\] rows=(\d+) cpu_misses=(\d+) workers=(\d+)/g)];
     if (paired) {
+        const io = [...log.matchAll(/qwen4: PLE io=(\w+) \(/g)];
+        if (io.length !== 1 || io[0][1] !== 'mmap')
+            throw Error('Expected runtime PLE mmap, saw ' + (io[0]?.[1] ?? 'no mode') + ' in ' + dir);
         const actual = [...log.matchAll(/\[sm75-avx2\] weight=(\w+) activation=(\w+)/g)];
         if (actual.map(m => m[1]).sort().join() !== 'q5_k,q6_k' || actual.some(m => m[2] !== arm))
             throw Error('Unverified AVX2 dispatch for ' + arm);
@@ -44,9 +50,9 @@ export function measure(dir, arm, log) {
         throw Error('No verified hybrid CPU miss activity in ' + dir);
     if (mode === 'gpu' && (samples.length || log.includes('spill-moe hybrid active')))
         throw Error('Baseline used CPU spill');
-    const projections = [...log.matchAll(/\[sm75-moe\] (gate_up|down) (q5_k|q6_k|q8_0) 228\b/g)];
-    const selective = [...log.matchAll(/\[sm75-selective\] prompt=(\d+) layers=(\d+) cpu_delta=(\d+)/g)];
-    const warmStats = [...log.matchAll(/\[sm75-warm\] prompt=(\d+) retain=(\d+) bytes=(\d+) us=(\d+)/g)];
+    const projections = [...requests.matchAll(/\[sm75-moe\] (gate_up|down) (q5_k|q6_k|q8_0) 228\b/g)];
+    const selective = [...requests.matchAll(/\[sm75-selective\] prompt=(\d+) layers=(\d+) cpu_delta=(\d+)/g)];
+    const warmStats = [...requests.matchAll(/\[sm75-warm\] prompt=(\d+) retain=(\d+) bytes=(\d+) us=(\d+)/g)];
     if (larger && plan.cards[0].vram_floor_bytes !== 384 * 1048576)
         throw Error('Expected 384 MiB VRAM reserve');
     if (larger || warmStats.length) {
@@ -55,14 +61,14 @@ export function measure(dir, arm, log) {
                 (mode === 'retain' && +m[3] !== 0)))
             throw Error('Unexpected cache warmup policy');
     }
-    const pipeline = [...log.matchAll(/\[sm75-overlap\] batches=(\d+)/g)];
+    const pipeline = [...requests.matchAll(/\[sm75-overlap\] batches=(\d+)/g)];
     if (mode !== 'overlap' && pipeline.length) throw Error('Overlap leaked into a control');
     if (splitMode) {
         if (selective.map(m => m[1]).join(',') !== '47,228,228,228' ||
             selective.some(m => m[2] !== '40' || m[3] !== '0') ||
             samples.some(m => m[1] !== '1') || log.includes('spill_prefill_decode_fallback'))
             throw Error('GPU prefill not verified for warmup and all three requests in ' + dir);
-        const warm = [...log.matchAll(/\[sm75-moe\] (gate_up|down) (q5_k|q6_k|q8_0) 47\b/g)];
+        const warm = [...requests.matchAll(/\[sm75-moe\] (gate_up|down) (q5_k|q6_k|q8_0) 47\b/g)];
         requireNative(warm, 'split warmup');
         if (warm.at(-1).index > selective[0].index) throw Error('Late warmup projection');
         // Each prefill ends before its decode windows. Exclude any pending
@@ -78,7 +84,7 @@ export function measure(dir, arm, log) {
             requireNative(projections.filter(m => m.index > selective[i-1].index &&
                 m.index < marker.index), 'split prompt ' + i);
             const windows = samples.filter(m => m.index > marker.index &&
-                m.index < (selective[i+1]?.index ?? log.length));
+                m.index < (selective[i+1]?.index ?? requests.length));
             if (windows.length < 126 || +windows.at(-1)[2] <= +windows[0][2])
                 throw Error('Missing CPU decode activity after split prefill ' + i);
         }
@@ -145,6 +151,7 @@ export function compare(script, model, out, trial = '--bench-spill') {
         const child = spawnSync(process.execPath, [script, model, '--bench-no-cache'], {
             encoding: 'utf8', maxBuffer: 32*1024*1024,
             env: { ...process.env, SEPPIA_SM75_Q8_K: arm === 'q8_k' ? '1' : '0',
+                   SEPPIA_SM75_BENCH_MMAP: trial === '--bench-q8k' ? '1' : '0',
                    SEPPIA_SM75_BENCH_SPILL: selective ? 'hybrid' : mode,
                    SEPPIA_SM75_BENCH_LARGER: larger ? '1' : '0',
                    SEPPIA_SM75_RETAIN_CACHE: mode === 'retain' ? '1' : '0',
