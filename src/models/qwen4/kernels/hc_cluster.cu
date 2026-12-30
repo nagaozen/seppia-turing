@@ -1087,7 +1087,11 @@ hc_up_pre_mix_q_kernel(const uint8_t* __restrict__ lq, const float* __restrict__
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+__global__ void __launch_bounds__(256)
+#else
 __global__ void __launch_bounds__(256, 2)
+#endif
 hc_up_pre_mix_bf16_kernel(const __nv_bfloat16* __restrict__ lo,
                           const __nv_bfloat16* __restrict__ w_up,
                           const __nv_bfloat16* __restrict__ hc_state, const float* __restrict__ rs,

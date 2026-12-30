@@ -1127,7 +1127,7 @@ __device__ __forceinline__ void stage_tc_dense_kv_paged_cta(
 }
 
 template <class Tag, int HeadDim>
-__global__ void __launch_bounds__(k_dm_nt, 2)
+__global__ void __launch_bounds__(k_dm_nt, k_dm_min_blocks)
 gqa_decode_paged_dense_m_kernel(GqaDecodePaged args, int splits, int m_groups, float scale_log2e,
                                 float* partials, uint32_t zero_opaque) {
     using S = GqaTcDenseMSmem<Tag::k_is_seal, HeadDim>;

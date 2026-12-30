@@ -114,7 +114,12 @@ __device__ __forceinline__ void gates_l2_body(const gate::Args& a, int g, int ra
     constexpr int k_rpc = k_gate_rank / B;
     constexpr int k_cpc = k_h / B;
     constexpr int k_c_iters = k_cpc / k_l2_grps;
-    constexpr int k_n = k_rpc * M;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    constexpr int k_batch = PreNormBf16 && B == 16 && M % 2 == 0 ? 2 : M;
+#else
+    constexpr int k_batch = M;
+#endif
+    constexpr int k_n = k_rpc * k_batch;
     static_assert(k_rpc * B == k_gate_rank && k_c_iters * k_l2_grps == k_cpc &&
                   (k_rpc == 2 || k_rpc == 4));
 
@@ -161,7 +166,7 @@ __device__ __forceinline__ void gates_l2_body(const gate::Args& a, int g, int ra
     float sd_pf = 1.0f;
     if constexpr (!Traits::k_is_bf16 && PreNormBf16) {
         if (t < k_n) {
-            const int r = t / M;
+            const int r = t / k_batch;
             const std::size_t wrow = static_cast<std::size_t>(g) * k_gate_rank + rank * k_rpc + r;
             sd_pf = Traits::load_scale(a.w_down_scales, wrow);
         }
@@ -201,26 +206,30 @@ __device__ __forceinline__ void gates_l2_body(const gate::Args& a, int g, int ra
 
     if constexpr (PreNormBf16) {
         wait_producers(cnt_prod, expected_prod);
-        float acc[k_n];
+#pragma unroll 1
+        for (int first = 0; first < M; first += k_batch) {
+            if (first != 0) __syncthreads();
+            float acc[k_n];
 #pragma unroll
-        for (int m = 0; m < M; ++m) {
-            const std::size_t off = static_cast<std::size_t>(m) * k_h + col;
-            float xh[8], xm[8];
-            const uint4 vh = __ldcg(reinterpret_cast<const uint4*>(xh_bf16_g + off));
-            const uint4 vm = __ldcg(reinterpret_cast<const uint4*>(xm_bf16_g + off));
-            unpack_bf16x8(vh, xh);
-            unpack_bf16x8(vm, xm);
+            for (int m = 0; m < k_batch; ++m) {
+                const std::size_t off = static_cast<std::size_t>(first + m) * k_h + col;
+                float xh[8], xm[8];
+                const uint4 vh = __ldcg(reinterpret_cast<const uint4*>(xh_bf16_g + off));
+                const uint4 vm = __ldcg(reinterpret_cast<const uint4*>(xm_bf16_g + off));
+                unpack_bf16x8(vh, xh);
+                unpack_bf16x8(vm, xm);
 #pragma unroll
-            for (int r = 0; r < k_rpc; ++r) acc[r * M + m] = dot_wd(r, xh, xm);
-        }
-        reduce_to_smem<k_n>(acc, red, warp, lane);
-        if (t < k_n) {
-            const int r = t / M;
-            const int m = t % M;
-            const float sum = sum_l2_warps(red, t);
-            __stcg(a.ws_down + (static_cast<std::size_t>(g) * M + m) * k_gate_rank +
-                       rank * k_rpc + r,
-                   round_bf16(Traits::k_is_bf16 ? sum : sum * sd_pf));
+                for (int r = 0; r < k_rpc; ++r) acc[r * k_batch + m] = dot_wd(r, xh, xm);
+            }
+            reduce_to_smem<k_n>(acc, red, warp, lane);
+            if (t < k_n) {
+                const int r = t / k_batch;
+                const int m = first + t % k_batch;
+                const float sum = sum_l2_warps(red, t);
+                __stcg(a.ws_down + (static_cast<std::size_t>(g) * M + m) * k_gate_rank +
+                           rank * k_rpc + r,
+                       round_bf16(Traits::k_is_bf16 ? sum : sum * sd_pf));
+            }
         }
     } else {
         pdl_wait_fenced(a.zero_opaque);

@@ -449,7 +449,7 @@ gqa_decode_tc_coop_kernel(const uint16_t* __restrict__ q, const uint16_t* __rest
 }
 
 template <class Tag, int HeadDim>
-__global__ void __launch_bounds__(k_dm_nt, 2)
+__global__ void __launch_bounds__(k_dm_nt, k_dm_min_blocks)
 gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate,
                              int gate_head_stride, int gate_row_stride,
                              const void* __restrict__ k_cache, const void* __restrict__ v_cache,
