@@ -128,7 +128,7 @@ inline constexpr int fit_resident(std::size_t avail_bytes, std::span<const std::
 
 constexpr std::size_t probe_host_budget(const HostMemInfo& mem, std::size_t pinned_bytes,
                                         std::size_t pin_limit_bytes, std::size_t pin_headroom_bytes,
-                                        bool has_pin_limit_override, bool is_windows,
+                                        bool /*has_pin_limit_override*/, bool is_windows,
                                         bool is_unified_memory) noexcept {
     if (is_unified_memory) return 0;
     const std::size_t pin_rem_bytes = sat_sub(pin_limit_bytes, pinned_bytes);
@@ -136,9 +136,6 @@ constexpr std::size_t probe_host_budget(const HostMemInfo& mem, std::size_t pinn
         constexpr std::size_t k_win_min_headroom_bytes = std::size_t{2} << 30;
         constexpr std::size_t k_win_max_headroom_bytes = std::size_t{8} << 30;
         constexpr std::size_t k_win_commit_cap_bytes = std::size_t{4352} << 20;
-        constexpr std::size_t k_win_48_gib = std::size_t{48} << 30;
-        constexpr std::size_t k_win_16_gib = std::size_t{16} << 30;
-
         const std::size_t avail_headroom_bytes =
             std::max(pin_headroom_bytes,
                      std::clamp(mem.total_bytes / 4, k_win_min_headroom_bytes,
@@ -148,13 +145,7 @@ constexpr std::size_t probe_host_budget(const HostMemInfo& mem, std::size_t pinn
         const std::size_t avail_cap_bytes =
             std::min(sat_sub(mem.available_bytes, avail_headroom_bytes),
                      sat_sub(mem.commit_available_bytes, commit_headroom_bytes));
-        const std::size_t ratio_cap_bytes =
-            has_pin_limit_override
-                ? pin_rem_bytes
-                : (mem.total_bytes <= k_win_48_gib
-                       ? std::min(k_win_16_gib, mul_div_floor(mem.available_bytes, 35, 100))
-                       : sat_sub(mem.total_bytes / 2, pinned_bytes));
-        return std::min({avail_cap_bytes, ratio_cap_bytes, pin_rem_bytes});
+        return std::min(avail_cap_bytes, pin_rem_bytes);
     }
     constexpr std::size_t k_linux_min_headroom_bytes = std::size_t{1} << 30;
     constexpr std::size_t k_linux_max_headroom_bytes = std::size_t{4352} << 20;

@@ -584,13 +584,8 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
         const std::size_t limit = default_host_pin_limit_bytes(total, true);
         const std::size_t got =
             vram::probe_host_budget(wm, 0, limit, 2 * k_gib, false, true, false);
-        if (total <= 48 * k_gib) {
-            log.check(got <= 16 * k_gib, "inv1_host_budget",
-                      "Win " + std::to_string(total / k_gib) + "G pin budget exceeded 16G cap");
-        } else {
-            log.check(got > 16 * k_gib, "inv1_host_budget",
-                      "Win " + std::to_string(total / k_gib) + "G pin budget stuck <= 16G");
-        }
+        log.check(got == limit, "inv1_host_budget",
+                  "Windows budget should reach the configured limit with ample headroom");
     }
     {
         const HostMemInfo wm{32 * k_gib, 28 * k_gib, 28 * k_gib, 0};
@@ -598,8 +593,8 @@ void test_invariant1_combinatorial_conservation(CheckLog& log,
             vram::probe_host_budget(wm, 0, 20 * k_gib, 2 * k_gib, false, true, false);
         const std::size_t with_ov =
             vram::probe_host_budget(wm, 0, 20 * k_gib, 2 * k_gib, true, true, false);
-        log.check(with_ov > no_ov && with_ov == 20 * k_gib, "inv1_host_budget",
-                  "Win override did not unlock explicit host pin cap");
+        log.check(with_ov == no_ov && with_ov == 20 * k_gib, "inv1_host_budget",
+                  "Windows pin cap was reduced by a second ratio limit");
     }
 
     const gpu::DeviceSnapshot dev96 = make_device(find_vram("96g_pro6000_sm120a"));

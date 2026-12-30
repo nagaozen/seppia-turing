@@ -1,5 +1,6 @@
 #include "models/qwen4/probe.h"
 
+#include "core/os.h"
 #include "models/common/footprint.h"
 #include "models/common/probe.h"
 #include "models/common/spill/packed.h"
@@ -264,7 +265,19 @@ gpu::ModelFootprint probe_qwen4_footprint(const FootprintProbeInput& in) {
     FinalizeReserveInput fin{};
     fin.model = cfg;
     fin.kv_fmt = probe_kv_fmt;
-    fin.prefill_chunk_tokens = std::min(eff_prefill_chunk, k_min_vram_clamped_chunk);
+    fin.prefill_chunk_tokens = eff_prefill_chunk;
+    if (has_ple) {
+        const int dim = cfg.ple_embed_dim > 0 ? cfg.ple_embed_dim : k_ple_embed_dim;
+        fin.ple_slot_bytes = choose_ple_ring_bytes(PleRingBudget{
+            .chunk_tokens = eff_prefill_chunk,
+            .min_step_rows = k_max_step_rows,
+            .per_tok_bytes = static_cast<std::size_t>(dim) * sizeof(uint16_t),
+            .vram_bytes = in.facts.vram_bytes,
+            .ram_avail_bytes = os::ram_available_bytes(),
+            .ram_headroom_bytes = os::host_pin_headroom_bytes(),
+            .host_pin_limit_bytes = os::host_pin_limit_bytes(),
+        });
+    }
     fin.has_ple = has_ple;
     fin.enable_spec = in.has_drafter;
     fin.kv_grow = true;
@@ -343,11 +356,12 @@ std::size_t estimate_non_prefill_reserve_bytes(const FinalizeReserveInput& in) n
         const std::size_t ple_dim =
             static_cast<std::size_t>(m.ple_embed_dim > 0 ? m.ple_embed_dim : k_ple_embed_dim);
         const std::size_t per_tok_bytes = ple_dim * sizeof(uint16_t);
-        const int ple_chunk =
-            std::max(64, std::clamp(in.prefill_chunk_tokens, 1, k_max_prefill_chunk_tokens));
-        const std::size_t want_ring =
-            std::min(k_max_ple_ring_bytes, static_cast<std::size_t>(ple_chunk) * per_tok_bytes);
-        ple_dev_bytes = 2u * math::align_up(want_ring, std::size_t{256});
+        const auto slot = in.ple_slot_bytes ? in.ple_slot_bytes : choose_ple_ring_bytes(PleRingBudget{
+            .chunk_tokens = in.prefill_chunk_tokens,
+            .min_step_rows = k_max_step_rows,
+            .per_tok_bytes = per_tok_bytes,
+        });
+        ple_dev_bytes = vram::sat_add(slot, slot);
     }
 
     std::size_t vmm_round_bytes = 0;

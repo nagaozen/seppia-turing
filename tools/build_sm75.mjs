@@ -80,7 +80,7 @@ function ensureMsvc() {
     report('Loading VS 2022 x64 tools from ' + install);
     const command = 'call "%SEPPIA_VS_BOOTSTRAP%" -no_logo -arch=x64 -host_arch=x64' +
                     ' && "%SEPPIA_NODE%" "%SEPPIA_BUILD_SCRIPT%"' +
-                    process.argv.slice(2).filter(a => ['--check-kquant', '--check-spill'].includes(a))
+                    process.argv.slice(2).filter(a => ['--check-kquant', '--check-spill', '--check-memory'].includes(a))
                         .map(a => ' ' + a).join('');
     const child = spawnSync(env.ComSpec || 'cmd.exe', ['/d', '/v:off', '/s', '/c', command], {
         cwd: root, stdio: 'inherit', windowsVerbatimArguments: true,
@@ -121,4 +121,15 @@ if (process.argv.includes('--check-spill')) {
     const test = join(dir, process.platform === 'win32' ? 'test_sm75_spill.exe' : 'test_sm75_spill');
     run('spill', test, [], root, { ...process.env, SEPPIA_SM75_Q8_K: '0' });
     run('spill-q8k', test, [], root, { ...process.env, SEPPIA_SM75_Q8_K: '1' });
+}
+
+if (process.argv.includes('--check-memory')) {
+    const names = ['gpu_memory_plan', 'models_qwen4_ple', 'vmm_elastic_kv',
+                   'vmm_elastic_roundtrip', 'kernels_qwen4_ple'];
+    run('memory-build', 'cmake', ['--build', dir, '--parallel', '1', '--target',
+                                  ...names.map(name => 'test_' + name)]);
+    for (const name of names) {
+        const suffix = process.platform === 'win32' ? '.exe' : '';
+        run(name, join(dir, 'test_' + name + suffix), [], dir);
+    }
 }

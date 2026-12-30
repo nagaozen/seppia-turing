@@ -1,5 +1,6 @@
 #include "cli/plan_core.h"
 #include "core/os.h"
+#include "core/heap.h"
 #include "core/safetensors.h"
 #include "engine/options.h"
 #include "engine/plan.h"
@@ -241,13 +242,28 @@ void test_layer1_vram_and_host_budget() {
     SEPPIA_TEST_EQ(vram::fit_resident(3 * k_gib, blocks, extra), 1);
     SEPPIA_TEST_EQ(vram::fit_resident(20 * k_gib, blocks), 4);
 
-    SEPPIA_TEST_EQ(default_host_pin_limit_bytes(64 * k_gib, true), 32 * k_gib);
+    SEPPIA_TEST_EQ(default_host_pin_limit_bytes(64 * k_gib, true), 30 * k_gib);
     SEPPIA_TEST_EQ(default_host_pin_limit_bytes(64 * k_gib, false), 48 * k_gib);
     SEPPIA_TEST_EQ(default_host_pin_limit_bytes(4 * k_gib, true), 2 * k_gib);
     SEPPIA_TEST_EQ(default_host_pin_limit_bytes(4 * k_gib, false), 2 * k_gib);
     SEPPIA_TEST_EQ(default_host_pin_limit_bytes(6 * k_gib, true), 2 * k_gib);
     SEPPIA_TEST_EQ(default_host_pin_limit_bytes(6 * k_gib, false), 2 * k_gib);
     SEPPIA_TEST_EQ(default_host_pin_limit_bytes(16 * k_gib, false), 12 * k_gib);
+
+    using cuda::choose_vmm_grow_step_bytes;
+    SEPPIA_TEST_EQ(choose_vmm_grow_step_bytes(16*k_mib, 8*k_mib, k_mib, true), 2*k_mib);
+    SEPPIA_TEST_EQ(choose_vmm_grow_step_bytes(16*k_mib, 8*k_mib, k_mib, false), 8*k_mib);
+    SEPPIA_TEST_EQ(choose_vmm_grow_step_bytes(16*k_mib, 8*k_mib, 4*k_mib, true), 4*k_mib);
+    SEPPIA_TEST_EQ(choose_vmm_grow_step_bytes(0, 8*k_mib, k_mib, true), std::size_t{0});
+    const auto windows = [](std::size_t avail, std::size_t commit, std::size_t pinned) {
+        const HostMemInfo mem{64*k_gib, avail, commit, 0};
+        return vram::probe_host_budget(mem, pinned, 30*k_gib, 2*k_gib, false, true, false);
+    };
+    SEPPIA_TEST_EQ(windows(48*k_gib, 48*k_gib, 23*k_gib), 7*k_gib);
+    SEPPIA_TEST_EQ(windows(10*k_gib, 48*k_gib, 0), 2*k_gib);
+    SEPPIA_TEST_EQ(windows(48*k_gib, 5*k_gib, 0), 768*k_mib);
+    SEPPIA_TEST_EQ(windows(48*k_gib, 4*k_gib, 0), std::size_t{0});
+    SEPPIA_TEST_EQ(windows(48*k_gib, 48*k_gib, 31*k_gib), std::size_t{0});
 
     const HostMemInfo m64{64 * k_gib, 20 * k_gib, 20 * k_gib, 0};
     SEPPIA_TEST_EQ(vram::probe_host_budget(m64, 0, 28 * k_gib, 1 * k_gib, false, false, true),
@@ -262,11 +278,7 @@ void test_layer1_vram_and_host_budget() {
         const std::size_t limit = default_host_pin_limit_bytes(total, true);
         const std::size_t got =
             vram::probe_host_budget(wm, 0, limit, 2 * k_gib, false, true, false);
-        if (total <= 48 * k_gib) {
-            SEPPIA_TEST_CHECK(got <= 16 * k_gib);
-        } else {
-            SEPPIA_TEST_CHECK(got > 16 * k_gib);
-        }
+        SEPPIA_TEST_EQ(got, limit);
     }
     {
         const HostMemInfo wm{32 * k_gib, 28 * k_gib, 28 * k_gib, 0};
@@ -274,7 +286,7 @@ void test_layer1_vram_and_host_budget() {
             vram::probe_host_budget(wm, 0, 20 * k_gib, 2 * k_gib, false, true, false);
         const std::size_t with_ov =
             vram::probe_host_budget(wm, 0, 20 * k_gib, 2 * k_gib, true, true, false);
-        SEPPIA_TEST_CHECK(with_ov > no_ov);
+        SEPPIA_TEST_CHECK(with_ov == no_ov);
         SEPPIA_TEST_EQ(with_ov, 20 * k_gib);
     }
 }

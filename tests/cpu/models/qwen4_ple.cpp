@@ -1,6 +1,7 @@
 #include "core/checkpoint.h"
 #include "core/safetensors.h"
 #include "gguf_writer.h"
+#include "models/qwen4/arch.h"
 #include "models/qwen4/ple.h"
 #include "seppia/weights.h"
 #include "test_support.h"
@@ -19,6 +20,32 @@ namespace {
 
 using namespace seppia;
 namespace q4 = seppia::models::qwen4;
+
+void test_ple_ring_budget() {
+    constexpr std::size_t mib = std::size_t{1} << 20, gib = mib * 1024;
+    q4::PleRingBudget b{256, q4::k_max_step_rows, 4096, 6*gib, 16*gib, 4*gib, 30*gib};
+    SEPPIA_TEST_EQ(q4::choose_ple_ring_bytes(b), mib);
+    b.chunk_tokens = 16384;
+    SEPPIA_TEST_EQ(q4::choose_ple_ring_bytes(b), 8*mib);
+    b.vram_bytes = 24*gib;
+    SEPPIA_TEST_EQ(q4::choose_ple_ring_bytes(b), 32*mib);
+    b.ram_avail_bytes = b.ram_headroom_bytes + 24*mib;
+    SEPPIA_TEST_EQ(q4::choose_ple_ring_bytes(b), 12*mib);
+    b.host_pin_limit_bytes = 128*mib;
+    SEPPIA_TEST_EQ(q4::choose_ple_ring_bytes(b), 8*mib);
+    q4::FinalizeReserveInput in{};
+    in.slot_state_bytes = in.spec_verify_row_bytes = 1;
+    const auto baseline = q4::estimate_non_prefill_reserve_bytes(in);
+    in.has_ple = true;
+    in.ple_slot_bytes = q4::choose_ple_ring_bytes(b);
+    SEPPIA_TEST_EQ(q4::estimate_non_prefill_reserve_bytes(in), baseline + 16*mib);
+    b.chunk_tokens = 1;
+    SEPPIA_TEST_EQ(q4::choose_ple_ring_bytes(b), 4096u * q4::k_max_step_rows);
+    b.per_tok_bytes = 0;
+    SEPPIA_TEST_EQ(q4::choose_ple_ring_bytes(b), std::size_t{0});
+    b.per_tok_bytes = std::numeric_limits<std::size_t>::max();
+    SEPPIA_TEST_EQ(q4::choose_ple_ring_bytes(b), std::numeric_limits<std::size_t>::max() - 255);
+}
 
 void test_ple_storage_row_bytes_matrix() {
     constexpr std::array<weights::Storage, 10> k_storages = {
@@ -318,6 +345,7 @@ void test_ple_io_modes_cache_clamp_and_prefetch_tsan() {
 
 int main() {
     return seppia::test::run("models_qwen4_ple", [] {
+        test_ple_ring_budget();
         test_ple_storage_row_bytes_matrix();
         test_ple_host_table_loads_q5_1_gguf();
         test_ple_hash_tree_parents_eos_image_and_corrupt_guards();
