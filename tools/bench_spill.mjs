@@ -6,7 +6,9 @@ import { join } from 'node:path';
 const read = (dir, name) => JSON.parse(readFileSync(join(dir, name), 'utf8'));
 const median = xs => [...xs].sort((a,b) => a-b)[1];
 
-export function measure(dir, mode, log) {
+export function measure(dir, arm, log) {
+    const paired = arm === 'fp32' || arm === 'q8_k';
+    const mode = paired ? 'retain' : arm;
     const plan = read(dir, 'plan.json');
     const { suite, rows } = read(dir, 'benchmark.json');
     const runs = rows.slice(1);
@@ -22,6 +24,13 @@ export function measure(dir, mode, log) {
         !(r.firstTextMs > 0 && r.firstTextMs < r.elapsed * 1000)))
         throw Error('Expected three valid uncached 228/128 requests in ' + dir);
     const samples = [...log.matchAll(/\[sm75-spill\] rows=(\d+) cpu_misses=(\d+) workers=(\d+)/g)];
+    if (paired) {
+        const actual = [...log.matchAll(/\[sm75-avx2\] weight=(\w+) activation=(\w+)/g)];
+        if (actual.map(m => m[1]).sort().join() !== 'q5_k,q6_k' || actual.some(m => m[2] !== arm))
+            throw Error('Unverified AVX2 dispatch for ' + arm);
+        if (samples.some(m => +m[3] !== 5) || plan.resolved_ple_io !== 'mmap')
+            throw Error('Expected five Dell workers and mmap PLE');
+    }
     let previous = 0, active = 0, single = 0;
     for (const [, n, value] of samples) {
         if (+value < previous) throw Error('CPU miss counter reset');
@@ -79,7 +88,7 @@ export function measure(dir, mode, log) {
         for (let i = 0; i < 3; i++) requireNative(projections.slice(i*80, i*80+80), mode);
     }
     return {
-        dir, mode, ple: plan.resolved_ple_io, cacheMiB: Math.round(plan.cards[0].expert_vram_bytes / 1048576),
+        dir, mode: arm, ple: plan.resolved_ple_io, cacheMiB: Math.round(plan.cards[0].expert_vram_bytes / 1048576),
         ...(warmStats.length ? {
             warmMiB: median(warmStats.slice(1).map(m => +m[3] / 1048576)),
             warmMs: median(warmStats.slice(1).map(m => +m[4] / 1000))
@@ -105,19 +114,38 @@ function difference(result, base) {
     return delta;
 }
 
+export function compareActivations(fp32, q8k) {
+    const a = fp32.dir, b = q8k.dir;
+    const cache = dir => read(dir, 'plan.json').cards[0].expert_vram_bytes;
+    if (!(cache(a) > 0) || cache(a) !== cache(b) ||
+        JSON.stringify(read(a, 'flags.json')) !== JSON.stringify(read(b, 'flags.json')))
+        throw Error('Expert cache or launch flags differ');
+    const rows = dir => read(dir, 'benchmark.json').rows.slice(1);
+    const ref = rows(a);
+    for (const [i, r] of rows(b).entries()) {
+        if (!r.text || r.text !== ref[i].text ||
+            JSON.stringify(r.request.messages) !== JSON.stringify(ref[i].request.messages))
+            throw Error('Prompt or greedy output differs on run ' + (i + 1));
+    }
+    return difference(q8k, fp32);
+}
+
 export function compare(script, model, out, trial = '--bench-spill') {
     if (process.env.SEPPIA_SM75_MOE_BF16 === '1') throw Error('Unset SEPPIA_SM75_MOE_BF16 first');
     const results = [];
-    const modes = trial === '--bench-residency' ? ['split', 'larger', 'retain'] :
+    const modes = trial === '--bench-q8k' ? ['fp32', 'q8_k'] :
+        trial === '--bench-residency' ? ['split', 'larger', 'retain'] :
         trial === '--bench-overlap' ? ['split', 'overlap'] :
         trial === '--bench-split' ? ['gpu', 'hybrid', 'split'] : ['gpu', 'hybrid'];
-    for (const mode of modes) {
+    for (const arm of modes) {
+        const mode = trial === '--bench-q8k' ? 'retain' : arm;
         const larger = mode === 'larger' || mode === 'retain';
         const selective = larger || mode === 'split' || mode === 'overlap';
-        console.log('Running', mode, 'copy-v2 on a fresh server. Output follows after shutdown.');
+        console.log('Running', arm, 'copy-v2 on a fresh server. Output follows after shutdown.');
         const child = spawnSync(process.execPath, [script, model, '--bench-no-cache'], {
             encoding: 'utf8', maxBuffer: 32*1024*1024,
-            env: { ...process.env, SEPPIA_SM75_BENCH_SPILL: selective ? 'hybrid' : mode,
+            env: { ...process.env, SEPPIA_SM75_Q8_K: arm === 'q8_k' ? '1' : '0',
+                   SEPPIA_SM75_BENCH_SPILL: selective ? 'hybrid' : mode,
                    SEPPIA_SM75_BENCH_LARGER: larger ? '1' : '0',
                    SEPPIA_SM75_RETAIN_CACHE: mode === 'retain' ? '1' : '0',
                    SEPPIA_SM75_OVERLAP: mode === 'overlap' ? '1' : '0',
@@ -126,12 +154,12 @@ export function compare(script, model, out, trial = '--bench-spill') {
         });
         if (child.error) throw child.error;
         const log = child.stdout + '\n' + child.stderr;
-        writeFileSync(join(out, mode + '.log'), log);
+        writeFileSync(join(out, arm + '.log'), log);
         console.log(log.replace(/^\[sm75-(?:moe|spill|overlap)\].*\r?\n/gm, '').trim());
-        if (child.status !== 0) throw Error(mode + ' failed. No comparison. See ' + out);
+        if (child.status !== 0) throw Error(arm + ' failed. No comparison. See ' + out);
         const dir = /^Run directory: (.+)$/m.exec(child.stdout)?.[1]?.trim();
         if (!dir) throw Error('Missing run directory');
-        results.push(measure(dir, mode, log));
+        results.push(measure(dir, arm, log));
     }
     if (results.some(r => r.ple !== results[0].ple)) throw Error('PLE modes differ. No comparison.');
     const report = Object.fromEntries(results.map(r => [r.mode, r]));
@@ -142,6 +170,11 @@ export function compare(script, model, out, trial = '--bench-spill') {
         report.largerVsSplitPercent = difference(larger, split);
         report.retainVsLargerPercent = difference(retain, larger);
         report.retainVsSplitPercent = difference(retain, split);
+    }
+    if (report.q8_k) {
+        report.q8kVsFp32Percent = compareActivations(report.fp32, report.q8_k);
+        console.log('PASS matched retain plans and three identical greedy outputs.');
+        console.log('Q8_K vs FP32, % (lower firstMs is better)', report.q8kVsFp32Percent);
     }
     if (gpu) report.deltaPercent = difference(hybrid, gpu);
     if (split && gpu) {

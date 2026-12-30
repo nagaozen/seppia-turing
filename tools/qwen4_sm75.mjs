@@ -14,8 +14,8 @@ function fail(message) {
     console.error(message);
     process.exit(1);
 }
-if (!model || (mode && !childRun && !['--plan-only', '--bench-spill', '--bench-split', '--bench-residency', '--serve-larger', '--serve-retain', '--bench-overlap', '--serve-overlap', '--serve-split', '--serve-hybrid', '--bench', '--bench-256', '--bench-no-cache', '--bench-native', '--serve-no-cache', '--bench-bf16', '--diagnose', '--isolate', '--boundary'].includes(mode)) || extra.length !== (childRun ? 1 : 0)) {
-    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench-spill|--bench-split|--bench-residency|--serve-larger|--serve-retain|--bench-overlap|--serve-overlap|--serve-split|--serve-hybrid|--bench|--bench-256|--bench-no-cache|--bench-native|--serve-no-cache|--bench-bf16|--diagnose|--isolate|--boundary]');
+if (!model || (mode && !childRun && !['--plan-only', '--bench-spill', '--bench-split', '--bench-q8k', '--bench-residency', '--serve-larger', '--serve-retain', '--bench-overlap', '--serve-overlap', '--serve-split', '--serve-hybrid', '--bench', '--bench-256', '--bench-no-cache', '--bench-native', '--serve-no-cache', '--bench-bf16', '--diagnose', '--isolate', '--boundary'].includes(mode)) || extra.length !== (childRun ? 1 : 0)) {
+    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench-spill|--bench-split|--bench-q8k|--bench-residency|--serve-larger|--serve-retain|--bench-overlap|--serve-overlap|--serve-split|--serve-hybrid|--bench|--bench-256|--bench-no-cache|--bench-native|--serve-no-cache|--bench-bf16|--diagnose|--isolate|--boundary]');
 }
 const path = resolve(model.trim().replace(/^"(.*)"$/, '$1'));
 if (!existsSync(exe)) fail('Build the CLI first with node tools/build_sm75.mjs');
@@ -59,7 +59,7 @@ if (mode === '--bench-native') {
 const out = childRun ? join(extra[0], chunk || mode.slice(9)) : mkdtempSync(join(dir, 'qwen4-'));
 if (childRun) mkdirSync(out);
 console.log('Run directory:', out);
-if (mode === '--bench-spill' || mode === '--bench-split' || mode === '--bench-overlap' || mode === '--bench-residency') {
+if (mode === '--bench-q8k' || mode === '--bench-spill' || mode === '--bench-split' || mode === '--bench-overlap' || mode === '--bench-residency') {
     const { compare } = await import('./bench_spill.mjs');
     compare(fileURLToPath(import.meta.url), path, out, mode);
     process.exit(0);

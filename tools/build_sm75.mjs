@@ -14,14 +14,14 @@ function report(line) {
     writeFileSync(summary, line + '\n', { flag: 'a' });
 }
 
-function run(stage, command, args, cwd = root) {
+function run(stage, command, args, cwd = root, env = process.env) {
     const log = join(dir, stage + '.log');
     report('Running ' + command + ' ' + args.join(' '));
     console.log('Log: ' + log);
     const fd = openSync(log, 'w');
     let result;
     try {
-        result = spawnSync(command, args, { cwd, stdio: ['ignore', fd, fd] });
+        result = spawnSync(command, args, { cwd, env, stdio: ['ignore', fd, fd] });
     } finally {
         closeSync(fd);
     }
@@ -51,7 +51,7 @@ function run(stage, command, args, cwd = root) {
         process.exit(result.status || 1);
     }
     report('PASS ' + stage);
-    if (stage === 'doctor' || stage === 'kquant' || stage === 'spill') report(lines.join('\n'));
+    if (stage === 'doctor' || stage === 'kquant' || stage === 'spill' || stage === 'spill-q8k') report(lines.join('\n'));
 }
 
 function ensureMsvc() {
@@ -118,5 +118,7 @@ if (process.argv.includes('--check-kquant')) {
 
 if (process.argv.includes('--check-spill')) {
     run('spill-build', 'cmake', ['--build', dir, '--target', 'test_sm75_spill', '--parallel', '1']);
-    run('spill', join(dir, process.platform === 'win32' ? 'test_sm75_spill.exe' : 'test_sm75_spill'), []);
+    const test = join(dir, process.platform === 'win32' ? 'test_sm75_spill.exe' : 'test_sm75_spill');
+    run('spill', test, [], root, { ...process.env, SEPPIA_SM75_Q8_K: '0' });
+    run('spill-q8k', test, [], root, { ...process.env, SEPPIA_SM75_Q8_K: '1' });
 }

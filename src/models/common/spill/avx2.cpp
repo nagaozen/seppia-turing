@@ -5,6 +5,9 @@
 
 #if defined(__x86_64__) || defined(_M_X64)
 
+#include "models/common/spill/q8k.h"
+
+#include <cstdio>
 #include <immintrin.h>
 
 #include <algorithm>
@@ -380,7 +383,21 @@ void packed_rows(const uint8_t* base, int begin, int end, int cols, const float*
 void packed_matvec_avx2(kernels::ExpertFormat fmt, const uint8_t* base, int begin, int end,
                         int cols, const float* x, int nt, float* y, int stride) noexcept {
     using kernels::ExpertFormat;
+    static const bool integer = env::flag("SEPPIA_SM75_Q8_K").value_or(false);
     auto run = [&]<ExpertFormat F>() {
+        if constexpr (F == ExpertFormat::q5_k || F == ExpertFormat::q6_k) {
+            static const bool logged = [] {
+                if (env::flag("SEPPIA_SM75_AUDIT_SPILL").value_or(false))
+                    std::fprintf(stderr, "[sm75-avx2] weight=%s activation=%s\n",
+                                 F == ExpertFormat::q5_k ? "q5_k" : "q6_k", integer ? "q8_k" : "fp32");
+                return true;
+            }();
+            (void)logged;
+            if (integer) {
+                q8k::rows<F == ExpertFormat::q5_k>(base, begin, end, cols, x, nt, y, stride);
+                return;
+            }
+        }
         if (nt == 1) packed_rows<F, true>(base, begin, end, cols, x, nt, y, stride);
         else packed_rows<F, false>(base, begin, end, cols, x, nt, y, stride);
     };

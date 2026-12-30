@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { measure } from './bench_spill.mjs';
+import { measure, compareActivations } from './bench_spill.mjs';
 
 function fixture(t) {
     const dir = mkdtempSync(join(tmpdir(), 'sm75-'));
@@ -13,7 +13,7 @@ function fixture(t) {
         resolved_kv_format: 'int8', cards: [{ expert_vram_bytes: 1199 * 1048576 }]
     }));
     const runs = [2400, 2440, 2500].map(firstTextMs => ({
-        check: 'pass', usage: { prompt_tokens: 228, completion_tokens: 128 },
+        check: 'pass', text: 'sample', request: { messages: ['copy'] }, usage: { prompt_tokens: 228, completion_tokens: 128 },
         firstTextMs, elapsed: firstTextMs/1000 + 127/16.74
     }));
     writeFileSync(join(dir, 'benchmark.json'), JSON.stringify({ suite: 'copy-v2', rows: [{}, ...runs] }));
@@ -78,4 +78,26 @@ test('cache trials verify reserve, warmup policy and copied bytes', t => {
     const retain = warm.replaceAll('retain=0', 'retain=1');
     assert.throws(() => measure(dir, 'retain', retain), /warmup policy/);
     assert.equal(measure(dir, 'retain', retain.replaceAll('bytes=1048576', 'bytes=0')).warmMiB, 0);
+});
+
+test('retain comparison requires actual dispatch, same cache, workers and outputs', t => {
+    function arm(mode, mib = 1712) {
+        const {dir, log} = fixture(t);
+        writeFileSync(join(dir, 'flags.json'), '["--spill-mode","hybrid"]');
+        writeFileSync(join(dir, 'plan.json'), JSON.stringify({
+            resolved_spill_mode: 'hybrid', resolved_ple_io: 'mmap', fitted_ctx_tokens: 2048,
+            resolved_kv_format: 'int8', cards: [{ expert_vram_bytes: mib * 1048576, vram_floor_bytes: 384 * 1048576 }]
+        }));
+        const audit = [log, ...[47,228,228,228].map(n =>
+            '[sm75-warm] prompt=' + n + ' retain=1 bytes=0 us=5'),
+            ...['q5_k','q6_k'].map(f => '[sm75-avx2] weight=' + f + ' activation=' + mode)].join('\n');
+        assert.throws(() => measure(dir, mode, audit.replace('q6_k activation=', 'other activation=')), /dispatch/);
+        assert.throws(() => measure(dir, mode, audit.replace('workers=5', 'workers=4')), /workers/);
+        return measure(dir, mode, audit);
+    }
+    const fp = arm('fp32'), q = arm('q8_k');
+    assert.equal(compareActivations(fp, q).decodeRate, 0);
+    assert.throws(() => compareActivations(fp, arm('q8_k', 1700)), /cache/);
+    writeFileSync(join(q.dir, 'benchmark.json'), JSON.stringify({rows: [{}, {text:'changed'}]}));
+    assert.throws(() => compareActivations(fp, q), /greedy/);
 });

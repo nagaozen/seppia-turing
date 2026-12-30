@@ -2,6 +2,7 @@
 #include "models/common/spill/packed.h"
 #include "sm75_matrix.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -18,6 +19,38 @@ float dot(const float* w, const float* x, int n) {
     for (int i = 0; i < n; ++i) sum += double(w[i]) * x[i];
     return static_cast<float>(sum);
 }
+
+bool integer_mode() {
+    return env::flag("SEPPIA_SM75_Q8_K").value_or(false);
+}
+
+void round_input(float* x, int n, F format) {
+    if (!integer_mode() || format == F::q8_0) return;
+    for (int b = 0; b < n; b += 256) {
+        float peak = 0;
+        for (int i = 0; i < 256; ++i) peak = std::max(peak, std::abs(x[b+i]));
+        if (peak == 0) continue;
+        for (int i = 0; i < 256; ++i)
+            x[b+i] = std::nearbyint(x[b+i] * (127.f / peak)) * (peak / 127.f);
+    }
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+void check_tail(F f) {
+    constexpr int cols = 9 * 256;
+    Matrix a(f, 8, cols);
+    std::vector<float> x(2 * cols), y(16, -777);
+    for (int j = 256; j < cols; ++j) x[j] = ((j * 73) % 317 - 158) / 256.f;
+    models::detail::packed_matvec_avx2(f, a.bytes.data(), 2, 7, cols, x.data(), 2, y.data(), 8);
+    round_input(x.data(), cols, f);
+    for (int i = 0; i < 16; ++i) {
+        const float ref = i % 8 >= 5 ? -777.f :
+            dot(a.decoded.data() + (2 + i % 8) * cols, x.data() + i / 8 * cols, cols);
+        if (!(std::abs(y[i] - ref) <= 1e-5f * (1 + std::abs(ref))))
+            throw std::runtime_error("Packed matvec tail or stride mismatch");
+    }
+}
+#endif
 
 void check(models::ExpertPool& pool, F gu, F dn, G layout, int rows) {
     Matrix a(gu, 4 * I, H), b(dn, 2 * H, I);
@@ -60,7 +93,9 @@ void check(models::ExpertPool& pool, F gu, F dn, G layout, int rows) {
                 if (out[p*H+j] != -777) throw std::runtime_error("GPU hit overwritten");
             continue;
         }
-        const auto* input = x.data() + (p/2)*H;
+        std::vector<float> row(x.begin() + (p/2)*H, x.begin() + (p/2+1)*H);
+        round_input(row.data(), H, gu);
+        const auto* input = row.data();
         const auto* w = a.decoded.data() + ids[p]*2*I*H;
         for (int j = 0; j < I; ++j) {
             const float g = dot(w + (layout == G::split ? j : 2*j)*H, input, H);
@@ -68,6 +103,7 @@ void check(models::ExpertPool& pool, F gu, F dn, G layout, int rows) {
             act[j] = round_b(models::eval_up_act_host(kernels::resolve_up_act_mode(layout, shape),
                                                        g, u, 0, 0));
         }
+        round_input(act.data(), I, dn);
         for (int j = 0; j < H; ++j) {
             const float ref = dot(b.decoded.data() + (ids[p]*H+j)*I, act.data(), I);
             const double delta = out[p*H+j] - ref;
@@ -89,6 +125,10 @@ void check(models::ExpertPool& pool, F gu, F dn, G layout, int rows) {
 
 int main() try {
     if (!models::packed_spill::available()) return 77;
+    std::printf("K-quant CPU activations %s\n", integer_mode() ? "Q8_K" : "FP32");
+#if defined(__x86_64__) || defined(_M_X64)
+    for (auto f : {F::q5_k, F::q6_k, F::q8_0}) check_tail(f);
+#endif
     models::ExpertPoolPlan plan;
     for (int workers : {5, 8}) {
         plan.worker_count = workers;
