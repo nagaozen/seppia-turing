@@ -118,7 +118,11 @@ __device__ __forceinline__ void store_swizzled_i8x16_as_f16(uint16_t* dst, int r
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+__global__ void __launch_bounds__(k_i8_nt, 1)
+#else
 __global__ void __launch_bounds__(k_i8_nt, 2)
+#endif
 gqa_prefill_sparse_grouped_u8_i8tc_kernel(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate, int gate_head_stride,
     int gate_row_stride, const uint8_t* __restrict__ k_cache, const uint8_t* __restrict__ v_cache,

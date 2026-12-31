@@ -147,7 +147,11 @@ __device__ __forceinline__ uint4 ld_hc_state_u4(const void* ptr, uint64_t pol) {
 }
 
 template <InjectMode Mode, int Chunk, int FuseRows, l2::Evict Evict>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+__global__ void __launch_bounds__(k_fuse_threads, 1)
+#else
 __global__ void __launch_bounds__(k_fuse_threads)
+#endif
 hc_norm_down_cluster_kernel(const __nv_bfloat16* __restrict__ hc_state, int tokens,
                             const float* __restrict__ hc_norm,
                             const void* __restrict__ inject_data,

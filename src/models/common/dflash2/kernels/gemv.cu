@@ -202,7 +202,11 @@ __device__ __forceinline__ void int4_g32_mma_accum(
         acc[mb][3] = 0.0f;
     }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    constexpr bool k_pipe = SplitK <= 4;
+#else
     constexpr bool k_pipe = (MBlocks == 1) || (SplitK <= 4);
+#endif
     uint4 av{}, bv{};
     uint2 sa_p{}, sb_p{};
     if constexpr (k_pipe) {
@@ -309,7 +313,11 @@ __device__ __forceinline__ void int4_g128_mma_accum(
         acc[mb][3] = 0.0f;
     }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    constexpr bool k_pipe = MBlocks == 1 && SplitK <= 4;
+#else
     constexpr bool k_pipe = (MBlocks == 1) || (MBlocks <= 3 && SplitK <= 4);
+#endif
     uint4 av{}, bv{};
     float sa = 0.0f, sb = 0.0f;
     if constexpr (k_pipe) {
@@ -386,7 +394,11 @@ __device__ __forceinline__ void int4_g128_mma_accum(
 }
 
 template <int SplitK, bool AddToOut, int MBlocks, seppia::kernels::l2::Evict Evict>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+__global__ void __launch_bounds__(SplitK * 32, 1)
+#else
 __global__ void __launch_bounds__(SplitK * 32)
+#endif
 int4_g32_gemv_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
                           const uint32_t* __restrict__ qwords,
                           const uint16_t* __restrict__ scales_f16, int rows, int cols,
@@ -510,7 +522,11 @@ int4_gemv_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
 }
 
 template <int SplitK, int MBlocks, bool IsG32, seppia::kernels::l2::Evict Evict>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+__global__ void __launch_bounds__(2 * SplitK * 32, 1)
+#else
 __global__ void __launch_bounds__(2 * SplitK * 32)
+#endif
 int4_gemv_swiglu_bf16_kernel(const __nv_bfloat16* __restrict__ x, int m,
                              const uint32_t* __restrict__ qwords,
                              const uint16_t* __restrict__ scales_f16, int inter, int cols,

@@ -313,6 +313,16 @@ __global__ void __launch_bounds__(k_pf_nt, 2) prefill_attn_kernel(const Prefill 
         for (int nt = 0; nt < k_bk / 8; ++nt) sc[nt][0] = sc[nt][1] = sc[nt][2] = sc[nt][3] = 0.0f;
 #pragma unroll
         for (int kk = 0; kk < k_dch / 2; ++kk) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+#pragma unroll
+            for (int np = 0; np < k_bk / 16; ++np) {
+                uint32_t b[4];
+                ldmatrix_x4(b, &s.k[swizzle_chunk<k_dch>(np * 16 + (lane & 7) + ((lane >> 4) << 3),
+                                                             kk * 2 + ((lane >> 3) & 1))]);
+                mma_m16n8k16_bf16(sc[2 * np], qf[kk], b[0], b[1]);
+                mma_m16n8k16_bf16(sc[2 * np + 1], qf[kk], b[2], b[3]);
+            }
+#else
             uint32_t b[k_bk / 16][4];
 #pragma unroll
             for (int np = 0; np < k_bk / 16; ++np) {
@@ -324,6 +334,7 @@ __global__ void __launch_bounds__(k_pf_nt, 2) prefill_attn_kernel(const Prefill 
                 mma_m16n8k16_bf16(sc[2 * np], qf[kk], b[np][0], b[np][1]);
                 mma_m16n8k16_bf16(sc[2 * np + 1], qf[kk], b[np][2], b[np][3]);
             }
+#endif
         }
 
         int w_d0 = 0;

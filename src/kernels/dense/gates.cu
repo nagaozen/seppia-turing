@@ -33,7 +33,11 @@ struct GateCfg {
 };
 
 template <int Cl, int M, bool UseCluster, l2::Evict Evict, weights::DenseFormat Fmt>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+__global__ void __launch_bounds__(GateCfg<Cl, Fmt>::k_nt, (M <= 2 && !(Cl == 16 && M == 2)) ? 2 : 1)
+#else
 __global__ void __launch_bounds__(GateCfg<Cl, Fmt>::k_nt, (M <= 2) ? 2 : 1)
+#endif
 gates_fused_kernel(gate::Args a) {
     using C = GateCfg<Cl, Fmt>;
     using Traits = gate::FmtTraits<Fmt>;
@@ -41,7 +45,11 @@ gates_fused_kernel(gate::Args a) {
     constexpr int k_dch = k_h / (8 * 32);
     constexpr int k_xpt = k_h / C::k_nt;
     constexpr int k_mq = (M + 3) / 4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    constexpr int k_xg = Cl == 16 && M == 2 ? 1 : M < C::k_xmax ? M : C::k_xmax;
+#else
     constexpr int k_xg = M < C::k_xmax ? M : C::k_xmax;
+#endif
     extern __shared__ __align__(16) uint8_t fg[];
     __shared__ __align__(16) float gall[M][k_gate_rank];
     __shared__ __align__(16) __nv_bfloat16 xs[M == 1 ? 2 : k_xg][2 * k_h];

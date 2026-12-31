@@ -264,6 +264,16 @@ __global__ void __launch_bounds__(Nt, 1) lb_prefill_kernel(const Prefill p) {
         for (int kk = 0; kk < 4; ++kk)
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+#pragma unroll
+                for (int bb = 0; bb < k_stage; ++bb) {
+                    const uint4 a = dcur[(bb * k_nfrag + 2 * kk + j) * 32];
+#pragma unroll
+                    for (int nn = 0; nn < 2; ++nn) {
+                        mma_u4_f16(s[bb][nn], a, qb[nn][2 * kk + j][0], qb[nn][2 * kk + j][1]);
+                    }
+                }
+#else
                 uint4 a[k_stage];
 #pragma unroll
                 for (int bb = 0; bb < k_stage; ++bb) a[bb] = dcur[(bb * k_nfrag + 2 * kk + j) * 32];
@@ -273,6 +283,7 @@ __global__ void __launch_bounds__(Nt, 1) lb_prefill_kernel(const Prefill p) {
                     for (int nn = 0; nn < 2; ++nn) {
                         mma_u4_f16(s[bb][nn], a[bb], qb[nn][2 * kk + j][0], qb[nn][2 * kk + j][1]);
                     }
+#endif
             }
 
         float mgrp[2][2] = {{st.m[0][0], st.m[0][1]}, {st.m[1][0], st.m[1][1]}};

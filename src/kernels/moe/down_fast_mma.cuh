@@ -133,7 +133,7 @@ moe_down_fused_compact_kernel(const uint16_t* __restrict__ act, const int32_t* _
 template <int kH, int kI, int kExperts, int k_fmt, bool k_streamk, l2::Evict E,
           bool Tree = false>
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
-__global__ void __launch_bounds__((kI / 128) * 32, kI == 1152 ? 2 : 3)
+__global__ void __launch_bounds__((kI / 128) * 32, kI == 1152 ? (k_streamk ? 1 : 2) : 3)
 #else
 __global__ void __launch_bounds__((kI / 128) * 32, 3)
 #endif
