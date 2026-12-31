@@ -34,7 +34,34 @@ function prefixLength(a, b) {
     return n;
 }
 
-async function benchmark(base, model, out, key, replay = false) {
+export function readKvPages(metrics, model) {
+    const lines = metrics.split(/\r?\n/);
+    function gauge(kind) {
+        const prefix = 'seppia_kv_' + kind + '_pages{model="' + model + '"} ';
+        const matches = lines.filter(line => line.startsWith(prefix));
+        const value = matches[0]?.slice(prefix.length).trim();
+        if (matches.length !== 1 || !/^\d+$/.test(value))
+            throw Error('Missing or ambiguous KV ' + kind + ' gauge for ' + model);
+        return Number(value);
+    }
+    return gauge('mapped') + '/' + gauge('reserved');
+}
+
+async function checkKv(base, model, headers, phase, attempts = 1) {
+    let pages;
+    for (let attempt = 0; attempt < attempts; ++attempt) {
+        const res = await fetch(new URL('/metrics', base), {
+            headers, signal: AbortSignal.timeout(3000), redirect: 'error'
+        });
+        if (!res.ok) throw Error('KV audit /metrics HTTP ' + res.status);
+        pages = readKvPages(await res.text(), model);
+        if (pages === '128/128') return pages;
+        if (attempt + 1 < attempts) await sleep(100);
+    }
+    throw Error('Expected 128/128 live KV pages ' + phase + ', saw ' + pages + '. No comparison.');
+}
+
+async function benchmark(base, model, out, key, replay = false, auditKv = false) {
     const headers = { 'Content-Type': 'application/json' };
     if (key) headers.Authorization = 'Bearer ' + key;
     const rows = [];
@@ -45,6 +72,7 @@ async function benchmark(base, model, out, key, replay = false) {
         const request = { model, messages: [{ role: 'user', content: prompt }],
             reasoning_effort: 'none', temperature: 0, max_tokens: i && !prefix ? 128 : 16, stream: true,
             stream_options: { include_usage: true } };
+        const kvBefore = auditKv && i ? await checkKv(base, model, headers, 'before run ' + i, i === 1 ? 12 : 1) : null;
         const start = performance.now();
         const res = await fetch(base + '/chat/completions', {
             method: 'POST', headers, body: JSON.stringify(request),
@@ -83,6 +111,11 @@ async function benchmark(base, model, out, key, replay = false) {
         row.check = i ? check(row, targets[i]) : 'warmup';
         const answer = normalize(text);
         const matched = prefixLength(answer, targets[i]);
+        if (kvBefore) {
+            row.kvBefore = kvBefore;
+            row.kvAfter = await checkKv(base, model, headers, 'after run ' + i);
+            console.log('Live KV run', i, row.kvBefore, '->', row.kvAfter);
+        }
         row.promptIndex = i;
         row.matchChars = matched;
         row.mismatch = matched === answer.length ? null : {
@@ -171,7 +204,7 @@ async function benchmark(base, model, out, key, replay = false) {
     console.log('Last output sample:', (measured.at(-1).text || measured.at(-1).reasoning).slice(0, 120));
 }
 
-export async function runLocal(exe, flags, out, replay = false) {
+export async function runLocal(exe, flags, out, replay = false, auditKv = false) {
     const model = 'sm75-' + randomUUID();
     const base = 'http://127.0.0.1:18075/v1';
     const key = process.env.SEPPIA_API_KEY;
@@ -190,7 +223,7 @@ export async function runLocal(exe, flags, out, replay = false) {
             if (res?.ok) {
                 if (!(await res.json()).data?.some(m => m.id === model)) throw Error('Port 18075 in use');
                 if (typeof replay === 'function') return await replay(base, model, key);
-                return await benchmark(base, model, out, key, replay);
+                return await benchmark(base, model, out, key, replay, auditKv);
             }
             if (res && res.status !== 503) throw Error('Model discovery HTTP ' + res.status);
             await sleep(1000);

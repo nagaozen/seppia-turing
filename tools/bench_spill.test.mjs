@@ -1,9 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { measure, compareActivations } from './bench_spill.mjs';
+
+import { readKvPages } from './bench_sm75.mjs';
+
+test('require unique live KV gauges for the server alias', () => {
+    const mapped = 'seppia_kv_mapped_pages{model="sm75-test"} 128';
+    const reserved = mapped.replace('mapped', 'reserved');
+    const metrics = [mapped, reserved, mapped.replace('test', 'other')].join('\r\n');
+    assert.equal(readKvPages(metrics, 'sm75-test'), '128/128');
+    assert.throws(() => readKvPages(mapped, 'sm75-test'), /reserved/);
+    assert.throws(() => readKvPages(metrics + '\n' + mapped, 'sm75-test'), /ambiguous/);
+});
 
 function fixture(t) {
     const dir = mkdtempSync(join(tmpdir(), 'sm75-'));
@@ -14,7 +25,7 @@ function fixture(t) {
     }));
     const runs = [2400, 2440, 2500].map(firstTextMs => ({
         check: 'pass', text: 'sample', request: { messages: ['copy'] }, usage: { prompt_tokens: 228, completion_tokens: 128 },
-        firstTextMs, elapsed: firstTextMs/1000 + 127/16.74
+        kvBefore: '128/128', kvAfter: '128/128', firstTextMs, elapsed: firstTextMs/1000 + 127/16.74
     }));
     writeFileSync(join(dir, 'benchmark.json'), JSON.stringify({ suite: 'copy-v2', rows: [{}, ...runs] }));
     const lines = ['spill-moe hybrid active'];
@@ -83,7 +94,7 @@ test('cache trials verify reserve, warmup policy and copied bytes', t => {
 test('retain comparison requires actual dispatch, same cache, workers and outputs', t => {
     function arm(mode, mib = 1712) {
         const {dir, log} = fixture(t);
-        writeFileSync(join(dir, 'flags.json'), '["--spill-mode","hybrid","--no-kv-grow"]');
+        writeFileSync(join(dir, 'flags.json'), '["--spill-mode","hybrid","--kv-grow","on"]');
         writeFileSync(join(dir, 'plan.json'), JSON.stringify({
             resolved_spill_mode: 'hybrid', resolved_ple_io: 'mmap', fitted_ctx_tokens: 2048,
             kv_initial_mapped_pages: 128, kv_reserved_pages: 128,
@@ -100,13 +111,23 @@ test('retain comparison requires actual dispatch, same cache, workers and output
         assert.throws(() => measure(dir, mode, audit.replace('seppia serve: ready', 'missing')), /warmup/);
         assert.throws(() => measure(dir, mode, audit.replace('q6_k activation=', 'other activation=')), /dispatch/);
         assert.throws(() => measure(dir, mode, audit.replace('workers=5', 'workers=4')), /workers/);
-        for (const pages of ['1/128', '1/1', '127/128', '128/256', 'unknown'])
+        for (const pages of ['0/128', '1/1', '129/128', '128/256', 'unknown'])
             assert.throws(() => measure(dir, mode, audit.replace('128/128', pages)), /KV pages/);
         assert.throws(() => measure(dir, mode, audit.replace('prompt=32', 'prompt=16')), /warmup/);
         assert.throws(() => measure(dir, mode, audit.replace('engine:', 'engine: batch pool kv_pages=1/128\nengine:')), /KV pages/);
-        const result = measure(dir, mode, audit);
+        const file = join(dir, 'benchmark.json');
+        const original = readFileSync(file, 'utf8');
+        for (const key of ['kvBefore', 'kvAfter']) {
+            const data = JSON.parse(original);
+            data.rows[2][key] = key === 'kvBefore' ? '127/128' : undefined;
+            writeFileSync(file, JSON.stringify(data));
+            assert.throws(() => measure(dir, mode, audit), /KV residency/);
+        }
+        writeFileSync(file, original);
+        const elastic = audit.replace('128/128', '1/128').replaceAll('prompt=32', 'prompt=16');
+        const result = measure(dir, mode, mode === 'fp32' ? audit : elastic);
         assert.equal(result.kvPages, '128/128');
-        assert.equal(result.startupTokens, 32);
+        assert.equal(result.startupTokens, mode === 'fp32' ? 32 : 16);
         return result;
     }
     const fp = arm('fp32'), q = arm('q8_k');
