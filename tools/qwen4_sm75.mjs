@@ -93,8 +93,8 @@ const flags = [path, '--ctx', '2048', '--prefill-chunk', chunk || (mode === '--b
     '--vram-budget', 'auto', '--moe-host-budget', 'auto', '--spill-mode', spill,
     '--embed-host', 'on', '--quant', mode?.endsWith('-bf16') ? 'kv=bf16' : 'kv=int8', '--kv-host-budget', 'off',
     '--kv-disk', 'off', '--drafter', 'none', '--no-vision', '--no-cuda-graphs'];
-if (mode === '--bench-no-cache' && process.env.SEPPIA_SM75_BENCH_MMAP === '1')
-    flags.push('--ple-io', 'mmap');
+const paired = mode === '--bench-no-cache' && process.env.SEPPIA_SM75_BENCH_MMAP === '1';
+if (paired) flags.push('--ple-io', 'mmap', '--no-kv-grow');
 if (larger) flags.push('--vram-reserve', '384M');
 if (noCache) flags.push('--cache-isolation', 'off');
 writeFileSync(join(out, 'flags.json'), JSON.stringify(flags, null, 2));
@@ -122,6 +122,8 @@ writeFileSync(join(out, 'plan.json'), plan.stdout);
 if (plan.status !== 0 || memory?.is_feasible !== true) {
     fail('Stopped before loading weights. ' + (memory?.reject_reason || plan.stderr || plan.status));
 }
+if (paired && (memory.kv_initial_mapped_pages !== 128 || memory.kv_reserved_pages !== 128))
+    fail('Expected a fixed 128/128 KV plan for 2048 tokens. See plan.json in ' + out);
 const mib = bytes => Math.round(bytes / 1048576);
 console.log('Plan:', memory.fitted_ctx_tokens, 'tokens, KV', memory.resolved_kv_format,
             'PLE', memory.resolved_ple_io, 'spill', memory.resolved_spill_mode);

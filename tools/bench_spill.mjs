@@ -27,7 +27,21 @@ export function measure(dir, arm, log) {
     const ready = log.indexOf('seppia serve: ready model=');
     const requests = ready < 0 ? log : log.slice(ready);
     const samples = [...requests.matchAll(/\[sm75-spill\] rows=(\d+) cpu_misses=(\d+) workers=(\d+)/g)];
+    const residency = {};
     if (paired) {
+        if (ready < 0) throw Error('Missing server readiness after startup warmup');
+        const startup = log.slice(0, ready);
+        const pools = [...startup.matchAll(/engine: batch pool [^\r\n]*?\bkv_pages=(\d+)\/(\d+)\b/g)];
+        if (plan.kv_initial_mapped_pages !== 128 || plan.kv_reserved_pages !== 128 ||
+            pools.length !== 1 || pools[0][1] !== '128' || pools[0][2] !== '128')
+            throw Error('Expected fixed 128/128 KV pages. Saw ' +
+                (pools.map(m => m[1] + '/' + m[2]).join(', ') || 'no pool') +
+                '. Close other GPU workloads and rerun both arms. See ' + dir);
+        const warm = [...startup.matchAll(/\[sm75-selective\] prompt=(\d+) layers=40 cpu_delta=0/g)];
+        if (warm.length !== 1 || warm[0][1] !== '32')
+            throw Error('Expected a 32-token GPU startup warmup in ' + dir);
+        residency.kvPages = pools[0][1] + '/' + pools[0][2];
+        residency.startupTokens = +warm[0][1];
         const io = [...log.matchAll(/qwen4: PLE io=(\w+) \(/g)];
         if (io.length !== 1 || io[0][1] !== 'mmap')
             throw Error('Expected runtime PLE mmap, saw ' + (io[0]?.[1] ?? 'no mode') + ' in ' + dir);
@@ -95,6 +109,7 @@ export function measure(dir, arm, log) {
     }
     return {
         dir, mode: arm, ple: plan.resolved_ple_io, cacheMiB: Math.round(plan.cards[0].expert_vram_bytes / 1048576),
+        ...residency,
         ...(warmStats.length ? {
             warmMiB: median(warmStats.slice(1).map(m => +m[3] / 1048576)),
             warmMs: median(warmStats.slice(1).map(m => +m[4] / 1000))
@@ -122,7 +137,11 @@ function difference(result, base) {
 
 export function compareActivations(fp32, q8k) {
     const a = fp32.dir, b = q8k.dir;
+    if ([fp32, q8k].some(r => r.kvPages !== '128/128' || r.startupTokens !== 32))
+        throw Error('Unverified KV residency or startup warmup');
     const cache = dir => read(dir, 'plan.json').cards[0].expert_vram_bytes;
+    if (!read(a, 'flags.json').includes('--no-kv-grow'))
+        throw Error('Expected fixed KV residency with --no-kv-grow');
     if (!(cache(a) > 0) || cache(a) !== cache(b) ||
         JSON.stringify(read(a, 'flags.json')) !== JSON.stringify(read(b, 'flags.json')))
         throw Error('Expert cache or launch flags differ');
@@ -180,7 +199,7 @@ export function compare(script, model, out, trial = '--bench-spill') {
     }
     if (report.q8_k) {
         report.q8kVsFp32Percent = compareActivations(report.fp32, report.q8_k);
-        console.log('PASS matched retain plans and three identical greedy outputs.');
+        console.log('PASS matched retain plans, fixed KV 128/128, 32-token startup and three identical greedy outputs.');
         console.log('Q8_K vs FP32, % (lower firstMs is better)', report.q8kVsFp32Percent);
     }
     if (gpu) report.deltaPercent = difference(hybrid, gpu);

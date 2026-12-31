@@ -83,14 +83,16 @@ test('cache trials verify reserve, warmup policy and copied bytes', t => {
 test('retain comparison requires actual dispatch, same cache, workers and outputs', t => {
     function arm(mode, mib = 1712) {
         const {dir, log} = fixture(t);
-        writeFileSync(join(dir, 'flags.json'), '["--spill-mode","hybrid"]');
+        writeFileSync(join(dir, 'flags.json'), '["--spill-mode","hybrid","--no-kv-grow"]');
         writeFileSync(join(dir, 'plan.json'), JSON.stringify({
             resolved_spill_mode: 'hybrid', resolved_ple_io: 'mmap', fitted_ctx_tokens: 2048,
+            kv_initial_mapped_pages: 128, kv_reserved_pages: 128,
             resolved_kv_format: 'int8', cards: [{ expert_vram_bytes: mib * 1048576, vram_floor_bytes: 384 * 1048576 }]
         }));
         const audit = ['qwen4: PLE io=mmap (14.31 GiB)',
-            '[sm75-selective] prompt=16 layers=40 cpu_delta=0',
-            '[sm75-warm] prompt=16 retain=1 bytes=0 us=1',
+            'engine: batch pool slots=1 kv_pages=128/128 (free=1039 MiB)',
+            '[sm75-selective] prompt=32 layers=40 cpu_delta=0',
+            '[sm75-warm] prompt=32 retain=1 bytes=0 us=1',
             ...['q5_k','q6_k'].map(f => '[sm75-avx2] weight=' + f + ' activation=' + mode),
             'seppia serve: ready model=sm75-test', log, ...[47,228,228,228].map(n =>
             '[sm75-warm] prompt=' + n + ' retain=1 bytes=0 us=5')].join('\n');
@@ -98,10 +100,18 @@ test('retain comparison requires actual dispatch, same cache, workers and output
         assert.throws(() => measure(dir, mode, audit.replace('seppia serve: ready', 'missing')), /warmup/);
         assert.throws(() => measure(dir, mode, audit.replace('q6_k activation=', 'other activation=')), /dispatch/);
         assert.throws(() => measure(dir, mode, audit.replace('workers=5', 'workers=4')), /workers/);
-        return measure(dir, mode, audit);
+        for (const pages of ['1/128', '1/1', '127/128', '128/256', 'unknown'])
+            assert.throws(() => measure(dir, mode, audit.replace('128/128', pages)), /KV pages/);
+        assert.throws(() => measure(dir, mode, audit.replace('prompt=32', 'prompt=16')), /warmup/);
+        assert.throws(() => measure(dir, mode, audit.replace('engine:', 'engine: batch pool kv_pages=1/128\nengine:')), /KV pages/);
+        const result = measure(dir, mode, audit);
+        assert.equal(result.kvPages, '128/128');
+        assert.equal(result.startupTokens, 32);
+        return result;
     }
     const fp = arm('fp32'), q = arm('q8_k');
     assert.equal(compareActivations(fp, q).decodeRate, 0);
+    assert.throws(() => compareActivations(fp, {...q, kvPages: '1/128'}), /KV residency/);
     assert.throws(() => compareActivations(fp, arm('q8_k', 1700)), /cache/);
     writeFileSync(join(q.dir, 'benchmark.json'), JSON.stringify({rows: [{}, {text:'changed'}]}));
     assert.throws(() => compareActivations(fp, q), /greedy/);
