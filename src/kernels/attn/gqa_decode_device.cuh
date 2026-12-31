@@ -16,6 +16,11 @@ inline constexpr int k_tc_tile = 16;
 
 inline constexpr int k_dm_nw = 8;
 inline constexpr int k_dm_nt = k_dm_nw * 32;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+inline constexpr int k_dm_min_blocks = 1;
+#else
+inline constexpr int k_dm_min_blocks = 2;
+#endif
 inline constexpr int k_dm_tile = 16;
 inline constexpr int k_direct_short_cutoff = 256;
 

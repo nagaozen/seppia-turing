@@ -610,7 +610,11 @@ gqa_compact_kv_slots_kernel(GqaCompactKvSlots args, uint32_t zero_opaque) {
 }
 
 template <int B, int HeadDim>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+__global__ void __launch_bounds__(k_paged_pack_nt, B == 2 ? 3 : 2)
+#else
 __global__ void __launch_bounds__(k_paged_pack_nt, B == 2 ? 4 : 2)
+#endif
 gqa_seal_step_slots_kernel(GqaSealStepSlots args, int kv_base, uint32_t zero_opaque) {
     constexpr int k_halves = HeadDim / 128;
     constexpr std::size_t k_blk_bytes = static_cast<std::size_t>(B * 256 + 32);

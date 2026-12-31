@@ -510,7 +510,11 @@ inline constexpr int k_up_warps_bf16tc = 4;
 inline constexpr int k_down_groups_bf16tc = 4;
 
 template <bool k_split, bool k_softcap, l2::Evict E>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+__global__ void __launch_bounds__(k_up_warps_bf16tc * 32, 6)
+#else
 __global__ void __launch_bounds__(k_up_warps_bf16tc * 32, 8)
+#endif
 moe_up_nvfp4_bf16tc_decode_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ idx,
                                   const uint8_t* __restrict__ w, const uint8_t* __restrict__ ws,
                                   const float* __restrict__ wfactor, int m, int hidden, int inter,

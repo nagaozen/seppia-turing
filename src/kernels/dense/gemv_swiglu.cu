@@ -395,7 +395,11 @@ void launch_swiglu_dp4a(const weights::Dense& w_gate, const weights::Dense& w_up
 }
 
 template <weights::DenseFormat Fmt, int M, l2::Evict Evict>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+__global__ void __launch_bounds__(256, M == 1 ? 3 : 4)
+#else
 __global__ void __launch_bounds__(256, 4)
+#endif
 gemv_swiglu_native_kernel(const uint8_t* __restrict__ wg, const float* __restrict__ sg,
                           const uint8_t* __restrict__ wu, const float* __restrict__ su, int rows,
                           int cols, const __nv_bfloat16* __restrict__ x,

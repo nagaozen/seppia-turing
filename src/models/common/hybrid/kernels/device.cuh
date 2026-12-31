@@ -4,6 +4,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/pdl.cuh"
 #include "kernels/common/slot_input.h"
+#include "seppia/kv.h"
 
 #include <cuda_bf16.h>
 
@@ -191,10 +192,9 @@ __device__ __forceinline__ int find_slot_row(const seppia::kernels::SlotInput* _
 template <int k_nt>
 __device__ __forceinline__ void slot_rmsnorm_neox_rope(
     const __nv_bfloat16* __restrict__ src, const float* __restrict__ norm_w,
-    __nv_bfloat16* __restrict__ dst, int head_dim, int rotary_dim, float eps,
+    void* __restrict__ dst_data, int head_dim, int rotary_dim, float eps,
     float neg_2_log_theta_over_d, int64_t pos, bool apply_rope, float* smem, float* s_rot,
-    uint8_t* __restrict__ dst_fp8 = nullptr, float* __restrict__ dst_fp8_scale = nullptr,
-    int8_t* __restrict__ dst_i8 = nullptr, uint16_t* __restrict__ dst_i8_scales = nullptr,
+    void* __restrict__ dst_aux = nullptr, kv::Format dst_fmt = kv::Format::bf16,
     float post_scale = 1.0f, bool interleaved_rope = false) {
     const int tid = static_cast<int>(threadIdx.x);
     float ss = 0.0f;
@@ -219,47 +219,6 @@ __device__ __forceinline__ void slot_rmsnorm_neox_rope(
     }
     __syncthreads();
 
-    if (dst_fp8 != nullptr || dst_i8 != nullptr) {
-        if (apply_rope && rotary_dim > 0) {
-            const int half_rot = rotary_dim >> 1;
-            for (int p = tid; p < half_rot; p += k_nt) {
-                const float inv_freq = expf(static_cast<float>(p) * neg_2_log_theta_over_d);
-                float s = 0.0f;
-                float c = 0.0f;
-                seppia::kernels::sincos_cody_waite(static_cast<float>(pos) * inv_freq, s, c);
-                const int i0 = interleaved_rope ? (p << 1) : p;
-                const int i1 = interleaved_rope ? (i0 + 1) : (p + half_rot);
-                const float x0 = s_rot[i0];
-                const float x1 = s_rot[i1];
-                s_rot[i0] = __bfloat162float(__float2bfloat16_rn(fmaf(x0, c, -x1 * s)));
-                s_rot[i1] = __bfloat162float(__float2bfloat16_rn(fmaf(x0, s, x1 * c)));
-            }
-            for (int d = rotary_dim + tid; d < head_dim; d += k_nt) {
-                s_rot[d] = __bfloat162float(__float2bfloat16_rn(s_rot[d]));
-            }
-            __syncthreads();
-            const float x = (tid < head_dim) ? s_rot[tid] : 0.0f;
-            if (dst_fp8 != nullptr) {
-                seppia::kernels::attn::detail::gqa_fp8_store_block<k_nt>(x, tid, head_dim, smem,
-                                                                         dst_fp8, dst_fp8_scale);
-            } else {
-                seppia::kernels::attn::detail::gqa_i8_store_warp32(x, tid, head_dim, dst_i8,
-                                                                   dst_i8_scales);
-            }
-        } else {
-            const float x =
-                (tid < head_dim) ? __bfloat162float(__float2bfloat16_rn(s_rot[tid])) : 0.0f;
-            if (dst_fp8 != nullptr) {
-                seppia::kernels::attn::detail::gqa_fp8_store_block<k_nt>(x, tid, head_dim, smem,
-                                                                         dst_fp8, dst_fp8_scale);
-            } else {
-                seppia::kernels::attn::detail::gqa_i8_store_warp32(x, tid, head_dim, dst_i8,
-                                                                   dst_i8_scales);
-            }
-        }
-        return;
-    }
-
     if (apply_rope && rotary_dim > 0) {
         const int half_rot = rotary_dim >> 1;
         for (int p = tid; p < half_rot; p += k_nt) {
@@ -271,15 +230,24 @@ __device__ __forceinline__ void slot_rmsnorm_neox_rope(
             const int i1 = interleaved_rope ? (i0 + 1) : (p + half_rot);
             const float x0 = s_rot[i0];
             const float x1 = s_rot[i1];
-            dst[i0] = __float2bfloat16_rn(fmaf(x0, c, -x1 * s));
-            dst[i1] = __float2bfloat16_rn(fmaf(x0, s, x1 * c));
+            s_rot[i0] = __bfloat162float(__float2bfloat16_rn(fmaf(x0, c, -x1 * s)));
+            s_rot[i1] = __bfloat162float(__float2bfloat16_rn(fmaf(x0, s, x1 * c)));
         }
-        for (int d = rotary_dim + tid; d < head_dim; d += k_nt) {
-            dst[d] = __float2bfloat16_rn(s_rot[d]);
-        }
+        __syncthreads();
+    }
+
+    if (dst_fmt == kv::Format::fp8) {
+        const float x = (tid < head_dim) ? s_rot[tid] : 0.0f;
+        seppia::kernels::attn::detail::gqa_fp8_store_block<k_nt>(
+            x, tid, head_dim, smem, static_cast<uint8_t*>(dst_data), static_cast<float*>(dst_aux));
+    } else if (dst_fmt == kv::Format::int8) {
+        const float x = (tid < head_dim) ? s_rot[tid] : 0.0f;
+        seppia::kernels::attn::detail::gqa_i8_store_warp32(
+            x, tid, head_dim, static_cast<int8_t*>(dst_data), static_cast<uint16_t*>(dst_aux));
     } else {
+        auto* const dst_bf16 = static_cast<__nv_bfloat16*>(dst_data);
         for (int d = tid; d < head_dim; d += k_nt) {
-            dst[d] = __float2bfloat16_rn(s_rot[d]);
+            dst_bf16[d] = __float2bfloat16_rn(s_rot[d]);
         }
     }
 }
