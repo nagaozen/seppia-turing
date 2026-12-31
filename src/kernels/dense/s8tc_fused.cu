@@ -32,8 +32,9 @@ __device__ __forceinline__ void emit_swiglu_bf16_q8(float g_sum, float u_sum, ui
 }
 
 template <weights::DenseFormat Fmt, int BT, l2::Evict Evict, int MTile = BT * 8>
-#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13 && \
-    (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ != 750)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+__global__ void __launch_bounds__(256, BT == 2 ? 1 : 2)
+#elif defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ < 13
 __global__ void __launch_bounds__(256, 2)
 #else
 __global__ void __launch_bounds__(256)
