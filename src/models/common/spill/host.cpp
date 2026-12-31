@@ -512,11 +512,12 @@ std::vector<int32_t> rank_experts_pe128(std::span<const float> scores, int limit
 
 ExpertPoolPlan plan_expert_pool(const os::CpuTopology& topo, int gpu_numa_node,
                                 std::size_t host_expert_bytes, std::size_t gpu_numa_free_bytes,
-                                bool is_gpu_numa_allowed) noexcept {
+                                bool is_gpu_numa_allowed, int requested_workers) noexcept {
     ExpertPoolPlan plan{};
     const int usable = std::max(1, topo.usable_physical_cores);
     int n = std::max(1, usable - 1);
     if (n >= 16) --n;
+    if (requested_workers > 0) n = std::min(requested_workers, usable);
     const bool is_hybrid = topo.perf_cores > 0 && topo.eff_cores > 0;
     if (is_hybrid) {
         const int hybrid_cap = std::max(1, topo.perf_cores - 1 + topo.eff_cores / 2);

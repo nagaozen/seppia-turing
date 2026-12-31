@@ -73,6 +73,7 @@ async function benchmark(base, model, out, key, replay = false, auditKv = false)
             reasoning_effort: 'none', temperature: 0, max_tokens: i && !prefix ? 128 : 16, stream: true,
             stream_options: { include_usage: true } };
         const kvBefore = auditKv && i ? await checkKv(base, model, headers, 'before run ' + i, i === 1 ? 12 : 1) : null;
+        const startMs = Date.now();
         const start = performance.now();
         const res = await fetch(base + '/chat/completions', {
             method: 'POST', headers, body: JSON.stringify(request),
@@ -112,6 +113,8 @@ async function benchmark(base, model, out, key, replay = false, auditKv = false)
         const answer = normalize(text);
         const matched = prefixLength(answer, targets[i]);
         if (kvBefore) {
+            row.startMs = startMs;
+            row.endMs = startMs + Math.round(end - start);
             row.kvBefore = kvBefore;
             row.kvAfter = await checkKv(base, model, headers, 'after run ' + i);
             console.log('Live KV run', i, row.kvBefore, '->', row.kvAfter);
@@ -208,6 +211,8 @@ export async function runLocal(exe, flags, out, replay = false, auditKv = false)
     const model = 'sm75-' + randomUUID();
     const base = 'http://127.0.0.1:18075/v1';
     const key = process.env.SEPPIA_API_KEY;
+    const stop = auditKv && process.env.SEPPIA_SM75_TELEMETRY === '1'
+        ? (await import('./sm75_telemetry.mjs')).monitor(out) : null;
     const child = spawn(exe, ['serve', ...flags, '--host', '127.0.0.1', '--port', '18075',
                               '--model-id', model], { stdio: 'inherit' });
     let failure;
@@ -230,6 +235,7 @@ export async function runLocal(exe, flags, out, replay = false, auditKv = false)
         }
         throw Error('Seppia readiness timeout');
     } finally {
+        stop?.();
         if (child.pid && child.exitCode === null && !child.signalCode) {
             child.kill();
             await Promise.race([stopped, sleep(5000, null, { ref: false })]);

@@ -117,7 +117,8 @@ if (process.argv.includes('--check-kquant')) {
 }
 
 if (process.argv.includes('--check-spill')) {
-    run('spill-build', 'cmake', ['--build', dir, '--target', 'test_sm75_spill', '--parallel', '1']);
+    run('spill-build', 'cmake', ['--build', dir, '--target', 'test_sm75_spill', 'test_spill_moe_host', '--parallel', '1']);
+    run('spill-host', join(dir, process.platform === 'win32' ? 'test_spill_moe_host.exe' : 'test_spill_moe_host'), []);
     const test = join(dir, process.platform === 'win32' ? 'test_sm75_spill.exe' : 'test_sm75_spill');
     run('spill', test, [], root, { ...process.env, SEPPIA_SM75_Q8_K: '0' });
     run('spill-q8k', test, [], root, { ...process.env, SEPPIA_SM75_Q8_K: '1' });

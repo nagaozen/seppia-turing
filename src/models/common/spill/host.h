@@ -132,7 +132,7 @@ struct ExpertPoolPlan {
 
 ExpertPoolPlan plan_expert_pool(const os::CpuTopology& topo, int gpu_numa_node,
                                 std::size_t host_expert_bytes, std::size_t gpu_numa_free_bytes,
-                                bool is_gpu_numa_allowed) noexcept;
+                                bool is_gpu_numa_allowed, int requested_workers = 0) noexcept;
 
 struct HostComputeProbe {
     double dram_gbps = 0.0;

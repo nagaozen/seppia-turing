@@ -137,3 +137,24 @@ test('retain comparison requires actual dispatch, same cache, workers and output
     writeFileSync(join(q.dir, 'benchmark.json'), JSON.stringify({rows: [{}, {text:'changed'}]}));
     assert.throws(() => compareActivations(fp, q), /greedy/);
 });
+
+import {schedule, aggregate, summarize} from './tune_sm75.mjs';
+import {parseGpu} from './sm75_telemetry.mjs';
+
+test('balanced order, six-request medians and full Q8_K grid', () => {
+    assert.deepEqual(schedule('abba').map(t => t.arm), ['fp32','q8_k','q8_k','fp32']);
+    assert.throws(() => schedule('abba',7));
+    assert.equal(new Set(schedule('sweep').map(t => t.workers+'-'+t.reserve)).size,12);
+    const r = aggregate([6,3,2,1,4,5].map(x => ({firstTextMs:100*x,elapsed:10})));
+    assert.equal(r.firstMs,350);
+    assert.equal(r.pooled,12.8);
+});
+
+test('telemetry excludes startup and unavailable sensors', () => {
+    const sample = parseGpu('1320, 7001, 63, [N/A], 52, 71, 5612, 532');
+    const r = summarize([{source:'gpu',ms:15,...sample},{source:'gpu',ms:1,gpuC:30}],
+        [{startMs:10,endMs:20}]);
+    assert.equal(r.gpuSamples,1);
+    assert.equal(r.gpuC.min,63);
+    assert.equal(r.gpuW,undefined);
+});

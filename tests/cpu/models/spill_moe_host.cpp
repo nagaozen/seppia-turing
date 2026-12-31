@@ -310,6 +310,17 @@ void test_crossover_and_pool_plan() {
     const int m_coarse = compute_crossover_tokens(coarse_moe);
     SEPPIA_TEST_CHECK(m_coarse >= 32 && m_coarse < 300);
 
+    os::CpuTopology dell{};
+    dell.usable_physical_cores = 6;
+    SEPPIA_TEST_EQ(plan_expert_pool(dell, -1, 0, 0, false).worker_count, 5);
+    for (int n = 3; n <= 6; ++n) {
+        const auto trial = plan_expert_pool(dell, -1, 0, 0, false, n);
+        SEPPIA_TEST_EQ(trial.worker_count, n);
+        SEPPIA_TEST_EQ(static_cast<int>(trial.worker_cpu_sets.size()), n);
+    }
+    dell.cgroup_cpu_quota = 4;
+    SEPPIA_TEST_EQ(plan_expert_pool(dell, -1, 0, 0, false, 6).worker_count, 3);
+
     os::CpuTopology i9_14900kf{};
     i9_14900kf.logical_cpus = 32;
     i9_14900kf.physical_cores = 24;

@@ -1337,8 +1337,17 @@ std::unique_ptr<SpillMoe> SpillMoe::create(const SpillMoeConfig& cfg, const gpu:
     const std::size_t gpu_numa_free =
         gpu_numa >= 0 ? os::numa_node_free_bytes(gpu_numa) : std::size_t{0};
     const bool gpu_numa_ok = gpu_numa >= 0 ? os::is_numa_node_allowed(gpu_numa) : false;
-    const ExpertPoolPlan plan =
-        plan_expert_pool(topo, gpu_numa, total_host_expert_bytes, gpu_numa_free, gpu_numa_ok);
+    int requested_workers = 0;
+    if (facts.cc() == 75) {
+        const auto value = env::str("SEPPIA_SM75_WORKERS");
+        if (!value.empty()) {
+            SEPPIA_CHECK(value.size() == 1 && value[0] >= '3' && value[0] <= '6',
+                         "SEPPIA_SM75_WORKERS must be 3 through 6");
+            requested_workers = value[0] - '0';
+        }
+    }
+    const ExpertPoolPlan plan = plan_expert_pool(
+        topo, gpu_numa, total_host_expert_bytes, gpu_numa_free, gpu_numa_ok, requested_workers);
     impl.pool = std::make_unique<ExpertPool>(plan, impl.max_hidden, impl.max_inter,
                                              cfg.max_decode_rows, impl.max_top_k);
 

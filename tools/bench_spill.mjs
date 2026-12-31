@@ -6,7 +6,7 @@ import { join } from 'node:path';
 const read = (dir, name) => JSON.parse(readFileSync(join(dir, name), 'utf8'));
 const median = xs => [...xs].sort((a,b) => a-b)[1];
 
-export function measure(dir, arm, log) {
+export function measure(dir, arm, log, {workers = 5, reserve = 384} = {}) {
     const paired = arm === 'fp32' || arm === 'q8_k';
     const mode = paired ? 'retain' : arm;
     const plan = read(dir, 'plan.json');
@@ -49,8 +49,8 @@ export function measure(dir, arm, log) {
         const actual = [...log.matchAll(/\[sm75-avx2\] weight=(\w+) activation=(\w+)/g)];
         if (actual.map(m => m[1]).sort().join() !== 'q5_k,q6_k' || actual.some(m => m[2] !== arm))
             throw Error('Unverified AVX2 dispatch for ' + arm);
-        if (samples.some(m => +m[3] !== 5) || plan.resolved_ple_io !== 'mmap')
-            throw Error('Expected five Dell workers and mmap PLE');
+        if (samples.some(m => +m[3] !== workers) || plan.resolved_ple_io !== 'mmap')
+            throw Error('Expected ' + workers + ' Dell workers and mmap PLE');
     }
     let previous = 0, active = 0, single = 0;
     for (const [, n, value] of samples) {
@@ -68,8 +68,8 @@ export function measure(dir, arm, log) {
     const projections = [...requests.matchAll(/\[sm75-moe\] (gate_up|down) (q5_k|q6_k|q8_0) 228\b/g)];
     const selective = [...requests.matchAll(/\[sm75-selective\] prompt=(\d+) layers=(\d+) cpu_delta=(\d+)/g)];
     const warmStats = [...requests.matchAll(/\[sm75-warm\] prompt=(\d+) retain=(\d+) bytes=(\d+) us=(\d+)/g)];
-    if (larger && plan.cards[0].vram_floor_bytes !== 384 * 1048576)
-        throw Error('Expected 384 MiB VRAM reserve');
+    if (larger && plan.cards[0].vram_floor_bytes !== reserve * 1048576)
+        throw Error('Expected ' + reserve + ' MiB VRAM reserve');
     if (larger || warmStats.length) {
         if (!splitMode || warmStats.map(m => m[1]).join(',') !== '47,228,228,228' ||
             warmStats.some(m => +m[2] !== Number(mode === 'retain') ||
@@ -138,6 +138,7 @@ function difference(result, base) {
 
 export function compareActivations(fp32, q8k) {
     const a = fp32.dir, b = q8k.dir;
+    if (fp32.workers !== q8k.workers) throw Error('Worker counts differ');
     if ([fp32, q8k].some(r => r.kvPages !== '128/128'))
         throw Error('Unverified KV residency');
     const cache = dir => read(dir, 'plan.json').cards[0].expert_vram_bytes;
@@ -164,31 +165,7 @@ export function compare(script, model, out, trial = '--bench-spill') {
         trial === '--bench-residency' ? ['split', 'larger', 'retain'] :
         trial === '--bench-overlap' ? ['split', 'overlap'] :
         trial === '--bench-split' ? ['gpu', 'hybrid', 'split'] : ['gpu', 'hybrid'];
-    for (const arm of modes) {
-        const mode = trial === '--bench-q8k' ? 'retain' : arm;
-        const larger = mode === 'larger' || mode === 'retain';
-        const selective = larger || mode === 'split' || mode === 'overlap';
-        console.log('Running', arm, 'copy-v2 on a fresh server. Output follows after shutdown.');
-        const child = spawnSync(process.execPath, [script, model, '--bench-no-cache'], {
-            encoding: 'utf8', maxBuffer: 32*1024*1024,
-            env: { ...process.env, SEPPIA_SM75_Q8_K: arm === 'q8_k' ? '1' : '0',
-                   SEPPIA_SM75_BENCH_MMAP: trial === '--bench-q8k' ? '1' : '0',
-                   SEPPIA_SM75_BENCH_SPILL: selective ? 'hybrid' : mode,
-                   SEPPIA_SM75_BENCH_LARGER: larger ? '1' : '0',
-                   SEPPIA_SM75_RETAIN_CACHE: mode === 'retain' ? '1' : '0',
-                   SEPPIA_SM75_OVERLAP: mode === 'overlap' ? '1' : '0',
-                   SEPPIA_SM75_GPU_PREFILL: selective ? '1' : '0',
-                   SEPPIA_SM75_AUDIT_MOE: '1', SEPPIA_SM75_AUDIT_SPILL: '1' }
-        });
-        if (child.error) throw child.error;
-        const log = child.stdout + '\n' + child.stderr;
-        writeFileSync(join(out, arm + '.log'), log);
-        console.log(log.replace(/^\[sm75-(?:moe|spill|overlap)\].*\r?\n/gm, '').trim());
-        if (child.status !== 0) throw Error(arm + ' failed. No comparison. See ' + out);
-        const dir = /^Run directory: (.+)$/m.exec(child.stdout)?.[1]?.trim();
-        if (!dir) throw Error('Missing run directory');
-        results.push(measure(dir, arm, log));
-    }
+    for (const arm of modes) results.push(runArm(script, model, out, arm));
     if (results.some(r => r.ple !== results[0].ple)) throw Error('PLE modes differ. No comparison.');
     const report = Object.fromEntries(results.map(r => [r.mode, r]));
     const { gpu, hybrid, split, overlap, larger, retain } = report;
@@ -231,4 +208,33 @@ export function compare(script, model, out, trial = '--bench-spill') {
         console.log('Split targets:', report.targets);
     }
     console.log('Comparison saved in', out);
+}
+
+export function runArm(script, model, out, arm, {workers = 5, reserve = 384, telemetry = false} = {}) {
+    const paired = arm === 'fp32' || arm === 'q8_k';
+    const mode = paired ? 'retain' : arm;
+    const larger = mode === 'larger' || mode === 'retain';
+    const selective = larger || mode === 'split' || mode === 'overlap';
+    console.log('Running', arm, 'copy-v2 on a fresh server. Output follows after shutdown.');
+    const child = spawnSync(process.execPath, [script, model, '--bench-no-cache'], {
+        encoding: 'utf8', maxBuffer: 32*1024*1024,
+        env: { ...process.env, ...(paired ? {
+                   SEPPIA_SM75_WORKERS: String(workers), SEPPIA_SM75_TRIAL_RESERVE: reserve + 'M',
+                   SEPPIA_SM75_TELEMETRY: telemetry ? '1' : '0' } : {}), SEPPIA_SM75_Q8_K: arm === 'q8_k' ? '1' : '0',
+               SEPPIA_SM75_BENCH_MMAP: paired ? '1' : '0',
+               SEPPIA_SM75_BENCH_SPILL: selective ? 'hybrid' : mode,
+               SEPPIA_SM75_BENCH_LARGER: larger ? '1' : '0',
+               SEPPIA_SM75_RETAIN_CACHE: mode === 'retain' ? '1' : '0',
+               SEPPIA_SM75_OVERLAP: mode === 'overlap' ? '1' : '0',
+               SEPPIA_SM75_GPU_PREFILL: selective ? '1' : '0',
+               SEPPIA_SM75_AUDIT_MOE: '1', SEPPIA_SM75_AUDIT_SPILL: '1' }
+    });
+    if (child.error) throw child.error;
+    const log = child.stdout + '\n' + child.stderr;
+    writeFileSync(join(out, arm + '.log'), log);
+    if (!telemetry || child.status !== 0) console.log(log.replace(/^\[sm75-(?:moe|spill|overlap)\].*\r?\n/gm, '').trim());
+    if (child.status !== 0) throw Error(arm + ' failed. No comparison. See ' + out);
+    const dir = /^Run directory: (.+)$/m.exec(child.stdout)?.[1]?.trim();
+    if (!dir) throw Error('Missing run directory');
+    return measure(dir, arm, log, {workers, reserve});
 }
