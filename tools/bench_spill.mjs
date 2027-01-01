@@ -1,3 +1,4 @@
+import { dell } from './dell_sm75.mjs';
 // Run sequentially so the servers never compete for the 6 GiB GPU.
 import { spawnSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -220,8 +221,10 @@ export function compare(script, model, out, trial = '--bench-spill') {
     console.log('Comparison saved in', out);
 }
 
-export function runArm(script, model, out, arm, {workers = 5, reserve = 384, telemetry = false} = {}) {
+export function runArm(script, model, out, arm, {workers, reserve, telemetry = false} = {}) {
     const paired = arm === 'fp32' || arm === 'q8_k';
+    workers ??= paired ? dell.workers : 5;
+    reserve ??= paired ? dell.reserve : 384;
     const mode = paired ? 'retain' : arm;
     const larger = mode === 'larger' || mode === 'retain';
     const selective = larger || mode === 'split' || mode === 'overlap';

@@ -1,4 +1,5 @@
 // First inference check on a local checkpoint. Benchmark mode starts a temporary loopback server.
+import { dell, dellProfile } from './dell_sm75.mjs';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -14,8 +15,8 @@ function fail(message) {
     console.error(message);
     process.exit(1);
 }
-if (!model || (mode && !childRun && !['--plan-only', '--bench-spill', '--bench-split', '--bench-q8k', '--bench-residency', '--serve-larger', '--serve-retain', '--bench-overlap', '--serve-overlap', '--serve-split', '--serve-hybrid', '--bench', '--bench-256', '--bench-no-cache', '--bench-native', '--serve-no-cache', '--bench-bf16', '--diagnose', '--isolate', '--boundary'].includes(mode)) || extra.length !== (childRun ? 1 : 0)) {
-    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--plan-only|--bench-spill|--bench-split|--bench-q8k|--bench-residency|--serve-larger|--serve-retain|--bench-overlap|--serve-overlap|--serve-split|--serve-hybrid|--bench|--bench-256|--bench-no-cache|--bench-native|--serve-no-cache|--bench-bf16|--diagnose|--isolate|--boundary]');
+if (!model || (mode && !childRun && !['--serve', '--serve-fp32', '--plan-only', '--bench-spill', '--bench-split', '--bench-q8k', '--bench-residency', '--serve-larger', '--serve-retain', '--bench-overlap', '--serve-overlap', '--serve-split', '--serve-hybrid', '--bench', '--bench-256', '--bench-no-cache', '--bench-native', '--serve-no-cache', '--bench-bf16', '--diagnose', '--isolate', '--boundary'].includes(mode)) || extra.length !== (childRun ? 1 : 0)) {
+    fail('Usage: node tools/qwen4_sm75.mjs MODEL [--serve|--serve-fp32|--plan-only|--bench-spill|--bench-split|--bench-q8k|--bench-residency|--serve-larger|--serve-retain|--bench-overlap|--serve-overlap|--serve-split|--serve-hybrid|--bench|--bench-256|--bench-no-cache|--bench-native|--serve-no-cache|--bench-bf16|--diagnose|--isolate|--boundary]');
 }
 const path = resolve(model.trim().replace(/^"(.*)"$/, '$1'));
 if (!existsSync(exe)) fail('Build the CLI first with node tools/build_sm75.mjs');
@@ -79,23 +80,33 @@ if (mode === '--diagnose' || mode === '--isolate') {
     console.log(isolate ? 'Isolation:' : 'Diagnosis:', JSON.stringify(results));
     process.exit(Object.values(results).every(r => r.passed) ? 0 : 2);
 }
-const larger = mode === '--serve-larger' || mode === '--serve-retain' ||
+const profile = dellProfile(mode, process.env);
+if (profile) {
+    Object.assign(process.env, profile);
+    console.log('Dell retain', profile.SEPPIA_SM75_Q8_K === '1' ? 'Q8_K' : 'FP32',
+                profile.SEPPIA_SM75_WORKERS, 'requested workers, reserve', dell.reserve, 'MiB');
+}
+const larger = mode === '--serve-larger' ||
     (mode === '--bench-no-cache' && process.env.SEPPIA_SM75_BENCH_LARGER === '1');
 const split = (larger && mode !== '--bench-no-cache') || mode === '--serve-split' || mode === '--serve-overlap';
-const serve = mode === '--serve-no-cache' || mode === '--serve-hybrid' || split;
-if (serve) process.env.SEPPIA_SM75_RETAIN_CACHE = mode === '--serve-retain' ? '1' : '0';
-if (serve) process.env.SEPPIA_SM75_OVERLAP = mode === '--serve-overlap' ? '1' : '0';
-if (serve) process.env.SEPPIA_SM75_GPU_PREFILL = split ? '1' : '0';
-const noCache = mode === '--bench-no-cache' || serve;
-const spill = split || mode === '--serve-hybrid' ? 'hybrid' :
+const serve = mode?.startsWith('--serve');
+if (serve && !profile) {
+    process.env.SEPPIA_SM75_RETAIN_CACHE = '0';
+    process.env.SEPPIA_SM75_OVERLAP = mode === '--serve-overlap' ? '1' : '0';
+    process.env.SEPPIA_SM75_GPU_PREFILL = split ? '1' : '0';
+}
+const noCache = !!profile || mode === '--bench-no-cache' || serve;
+const spill = profile || split || mode === '--serve-hybrid' ? 'hybrid' :
     mode === '--bench-no-cache' ? (process.env.SEPPIA_SM75_BENCH_SPILL ?? 'gpu') : 'auto';
 const flags = [path, '--ctx', '2048', '--prefill-chunk', chunk || (mode === '--bench-256' || noCache ? '256' : '128'), '--max-batch', '1',
     '--vram-budget', 'auto', '--moe-host-budget', 'auto', '--spill-mode', spill,
     '--embed-host', 'on', '--quant', mode?.endsWith('-bf16') ? 'kv=bf16' : 'kv=int8', '--kv-host-budget', 'off',
     '--kv-disk', 'off', '--drafter', 'none', '--no-vision', '--no-cuda-graphs'];
 const paired = mode === '--bench-no-cache' && process.env.SEPPIA_SM75_BENCH_MMAP === '1';
-if (paired) flags.push('--ple-io', 'mmap', '--kv-grow', 'on');
-if (larger) flags.push('--vram-reserve', paired ? (process.env.SEPPIA_SM75_TRIAL_RESERVE || '384M') : '384M');
+if (paired || profile) flags.push('--ple-io', 'mmap', '--kv-grow', 'on');
+if (profile || paired) flags.push('--vram-reserve',
+    (paired && process.env.SEPPIA_SM75_TRIAL_RESERVE) || dell.reserve + 'M');
+else if (larger) flags.push('--vram-reserve', '384M');
 if (noCache) flags.push('--cache-isolation', 'off');
 writeFileSync(join(out, 'flags.json'), JSON.stringify(flags, null, 2));
 
@@ -122,7 +133,7 @@ writeFileSync(join(out, 'plan.json'), plan.stdout);
 if (plan.status !== 0 || memory?.is_feasible !== true) {
     fail('Stopped before loading weights. ' + (memory?.reject_reason || plan.stderr || plan.status));
 }
-if (paired && (memory.fitted_ctx_tokens !== 2048 || memory.kv_reserved_pages !== 128))
+if ((paired || profile) && (memory.fitted_ctx_tokens !== 2048 || memory.kv_reserved_pages !== 128))
     fail('Expected 128 reserved KV pages for 2048 tokens. See plan.json in ' + out);
 const mib = bytes => Math.round(bytes / 1048576);
 console.log('Plan:', memory.fitted_ctx_tokens, 'tokens, KV', memory.resolved_kv_format,
@@ -136,7 +147,7 @@ for (const card of memory.cards) {
 }
 if (mode === '--plan-only') process.exit(0);
 
-if (split && memory.resolved_spill_mode !== 'hybrid') fail('Split serving requires hybrid spill.');
+if ((split || profile) && memory.resolved_spill_mode !== 'hybrid') fail('Split serving requires hybrid spill.');
 if (serve) {
     const server = spawnSync(exe, ['serve', ...flags, '--host', '127.0.0.1', '--port', '18075',
         '--model-id', 'qwen4-sm75'], { stdio: 'inherit' });

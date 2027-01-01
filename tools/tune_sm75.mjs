@@ -1,3 +1,4 @@
+import { dell } from './dell_sm75.mjs';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,7 +17,7 @@ export function aggregate(data) {
     };
 }
 
-export function schedule(mode, workers=5, reserve=384) {
+export function schedule(mode, workers=dell.workers, reserve=dell.reserve) {
     if (mode === 'abba' && [3,4,5,6].includes(workers) && [384,512,640].includes(reserve))
         return ['fp32','q8_k','q8_k','fp32'].map(arm => ({arm,workers,reserve}));
     if (mode === 'sweep') {
@@ -40,7 +41,7 @@ export function summarize(samples, runs) {
     return out;
 }
 
-function main([model,mode,label='idle',w='5',v='384',...extra]) {
+function main([model,mode,label='idle',w=dell.workers,v=dell.reserve,...extra]) {
     if (!model || !['abba','sweep'].includes(mode) || !/^[\w-]{1,40}$/.test(label) ||
         extra.length || (mode === 'sweep' && process.argv.length > 5))
         throw Error('Usage: node tools/tune_sm75.mjs MODEL abba|sweep [LABEL] [WORKERS RESERVE_MiB for abba]');

@@ -160,6 +160,25 @@ test('retain comparison requires actual dispatch, same cache, workers and output
     assert.throws(() => compareActivations(fp, q), /greedy/);
 });
 
+import { dellProfile } from './dell_sm75.mjs';
+
+test('Dell retain defaults and explicit FP32 preserve the same execution policy', () => {
+    const profile = dellProfile('--serve', {});
+    assert.deepEqual(profile, {
+        SEPPIA_SM75_Q8_K: '1', SEPPIA_SM75_WORKERS: '6', SEPPIA_SM75_RETAIN_CACHE: '1',
+        SEPPIA_SM75_GPU_PREFILL: '1', SEPPIA_SM75_OVERLAP: '0'
+    });
+    for (const mode of [undefined, '--plan-only', '--serve-retain'])
+        assert.deepEqual(dellProfile(mode, {}), profile);
+    const fp32 = {...profile, SEPPIA_SM75_Q8_K: '0'};
+    assert.deepEqual(dellProfile('--serve-fp32', profile), fp32);
+    assert.deepEqual(dellProfile('--serve', fp32), fp32);
+    assert.equal(dellProfile('--serve', {SEPPIA_SM75_WORKERS: '4'}).SEPPIA_SM75_WORKERS, '4');
+    for (const mode of ['--bench-no-cache', '--serve-hybrid', '--serve-larger', '--boundary'])
+        assert.equal(dellProfile(mode, {}), null);
+    assert.ok(schedule('abba').every(t => t.workers === 6 && t.reserve === 512));
+});
+
 import {schedule, aggregate, summarize} from './tune_sm75.mjs';
 import {parseGpu} from './sm75_telemetry.mjs';
 
