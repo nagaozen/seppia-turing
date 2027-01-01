@@ -10,7 +10,7 @@ export function measure(dir, arm, log, {workers = 5, reserve = 384} = {}) {
     const paired = arm === 'fp32' || arm === 'q8_k';
     const mode = paired ? 'retain' : arm;
     const plan = read(dir, 'plan.json');
-    const { suite, rows } = read(dir, 'benchmark.json');
+    const { suite, rows, kvPrime } = read(dir, 'benchmark.json');
     const runs = rows.slice(1);
     const larger = mode === 'larger' || mode === 'retain';
     const splitMode = larger || mode === 'split' || mode === 'overlap';
@@ -25,9 +25,18 @@ export function measure(dir, arm, log, {workers = 5, reserve = 384} = {}) {
         throw Error('Expected three valid uncached 228/128 requests in ' + dir);
     // Startup calibration can exercise both AVX2 formats and a synthetic prefill.
     const ready = log.indexOf('seppia serve: ready model=');
-    const requests = ready < 0 ? log : log.slice(ready);
+    let requests = ready < 0 ? log : log.slice(ready);
+    if (paired && kvPrime) {
+        // Chunked prime markers are separate from the four copy-v2 requests.
+        const start = requests.search(/^start id=\S+ prompt=47\b/m);
+        if (kvPrime.pages !== '128/128' || !Number.isInteger(kvPrime.tokens) ||
+            kvPrime.tokens < 1792 || kvPrime.tokens >= 2048 ||
+            start < 0 || !requests.slice(0, start).includes('[sm75-selective] prompt='))
+            throw Error('Missing verified KV prime in ' + dir);
+        requests = requests.slice(start);
+    }
     const samples = [...requests.matchAll(/\[sm75-spill\] rows=(\d+) cpu_misses=(\d+) workers=(\d+)/g)];
-    const residency = {};
+    const residency = kvPrime ? {primeTokens: kvPrime.tokens} : {};
     if (paired) {
         if (ready < 0) throw Error('Missing server readiness after startup warmup');
         const startup = log.slice(0, ready);
@@ -138,6 +147,7 @@ function difference(result, base) {
 
 export function compareActivations(fp32, q8k) {
     const a = fp32.dir, b = q8k.dir;
+    if (fp32.primeTokens !== q8k.primeTokens) throw Error('KV prime lengths differ');
     if (fp32.workers !== q8k.workers) throw Error('Worker counts differ');
     if ([fp32, q8k].some(r => r.kvPages !== '128/128'))
         throw Error('Unverified KV residency');

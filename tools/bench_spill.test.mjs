@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { measure, compareActivations } from './bench_spill.mjs';
 
-import { readKvPages } from './bench_sm75.mjs';
+import { readKvPages, primeKv } from './bench_sm75.mjs';
 
 test('require unique live KV gauges for the server alias', () => {
     const mapped = 'seppia_kv_mapped_pages{model="sm75-test"} 128';
@@ -14,6 +14,23 @@ test('require unique live KV gauges for the server alias', () => {
     assert.equal(readKvPages(metrics, 'sm75-test'), '128/128');
     assert.throws(() => readKvPages(mapped, 'sm75-test'), /reserved/);
     assert.throws(() => readKvPages(metrics + '\n' + mapped, 'sm75-test'), /ambiguous/);
+});
+
+test('prime requests full admission and verifies live metrics', async t => {
+    const model = 'sm75-test';
+    let tokens = 1824;
+    t.mock.method(globalThis, 'fetch', async (url, opts) => {
+        if (String(url).endsWith('/metrics')) return new Response(
+            'seppia_kv_mapped_pages{model="sm75-test"} 128\nseppia_kv_reserved_pages{model="sm75-test"} 128');
+        const req = JSON.parse(opts.body);
+        assert.equal(req.max_tokens, 1);
+        assert.equal(req.messages[0].content, ' x'.repeat(1800));
+        return Response.json({usage: {prompt_tokens: tokens}});
+    });
+    const prime = () => primeKv('http://localhost/v1', model, {});
+    assert.deepEqual(await prime(), {tokens, pages: '128/128'});
+    tokens = 47;
+    await assert.rejects(prime(), /prompt length/);
 });
 
 function fixture(t) {
@@ -117,6 +134,11 @@ test('retain comparison requires actual dispatch, same cache, workers and output
         assert.throws(() => measure(dir, mode, audit.replace('engine:', 'engine: batch pool kv_pages=1/128\nengine:')), /KV pages/);
         const file = join(dir, 'benchmark.json');
         const original = readFileSync(file, 'utf8');
+        const primed = audit.replace(log, 'start id=p prompt=1824\r\n[sm75-selective] prompt=256 layers=40 cpu_delta=0\nstart id=w prompt=47\n' + log);
+        writeFileSync(file, JSON.stringify({...JSON.parse(original), kvPrime: {tokens: 1824, pages: '128/128'}}));
+        assert.equal(measure(dir, mode, primed.replace('128/128', '57/128')).primeTokens, 1824);
+        assert.throws(() => measure(dir, mode, audit), /KV prime/);
+        writeFileSync(file, original);
         for (const key of ['kvBefore', 'kvAfter']) {
             const data = JSON.parse(original);
             data.rows[2][key] = key === 'kvBefore' ? '127/128' : undefined;

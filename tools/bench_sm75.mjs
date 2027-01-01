@@ -61,9 +61,27 @@ async function checkKv(base, model, headers, phase, attempts = 1) {
     throw Error('Expected 128/128 live KV pages ' + phase + ', saw ' + pages + '. No comparison.');
 }
 
+// Admission includes 256 tokens of headroom. A short warmup fits partial pools
+// such as 57/128 and never triggers growth. Prime every paired arm identically.
+export async function primeKv(base, model, headers) {
+    const res = await fetch(base + '/chat/completions', {
+        method: 'POST', headers, redirect: 'error', signal: AbortSignal.timeout(300000),
+        body: JSON.stringify({ model, messages: [{role: 'user', content: ' x'.repeat(1800)}],
+            reasoning_effort: 'none', temperature: 0, max_tokens: 1, stream: false })
+    });
+    if (!res.ok) throw Error('KV prime HTTP ' + res.status + ' ' + (await res.text()).slice(-500));
+    const tokens = (await res.json()).usage?.prompt_tokens;
+    if (!Number.isInteger(tokens) || tokens < 1792 || tokens >= 2048)
+        throw Error('Unexpected KV prime prompt length ' + tokens);
+    const pages = await checkKv(base, model, headers, 'after KV prime', 12);
+    console.log('Untimed KV prime', tokens, 'tokens, live pages', pages);
+    return {tokens, pages};
+}
+
 async function benchmark(base, model, out, key, replay = false, auditKv = false) {
     const headers = { 'Content-Type': 'application/json' };
     if (key) headers.Authorization = 'Bearer ' + key;
+    const kvPrime = auditKv ? await primeKv(base, model, headers) : undefined;
     const rows = [];
     const prefix = replay === 'prefix' || replay === 'reference';
     const order = prefix ? [2] : replay ? [2, 1, 2, 3] : [0, 1, 2, 3];
@@ -131,7 +149,7 @@ async function benchmark(base, model, out, key, replay = false, auditKv = false)
                 tokens === 16 && finish === 'length' ? 'pass' : 'prefix failed';
         }
         rows.push(row);
-        writeFileSync(join(out, 'benchmark.json'), JSON.stringify({ suite: prefix ? 'prefix-v1' : replay ? 'replay-v1' : 'copy-v2', base, model, rows }, null, 2));
+        writeFileSync(join(out, 'benchmark.json'), JSON.stringify({ suite: prefix ? 'prefix-v1' : replay ? 'replay-v1' : 'copy-v2', base, model, kvPrime, rows }, null, 2));
         console.log(replay ? 'Step ' + rows.length + ' passage ' + ' ABC'[i] : i ? 'Run ' + i : 'Warmup', 'prompt', usage?.prompt_tokens ?? '?',
             'generated', tokens ?? '?', 'first text', Math.round(row.firstTextMs), 'ms',
             'total', elapsed.toFixed(2), 's', row.totalRate?.toFixed(2) ?? '?', 'end-to-end tok/s',
