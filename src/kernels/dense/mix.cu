@@ -149,7 +149,11 @@ __global__ void __launch_bounds__(k_mix_t_pf) mix_pair_prefill_kernel(MixKernelA
 }
 
 template <int Ns, int Q, bool HasCopies, bool HasEdit>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+__global__ void __launch_bounds__(k_mix_t_dec, 1) mix_kernel(MixKernelArgs a) {
+#else
 __global__ void __launch_bounds__(k_mix_t_dec) mix_kernel(MixKernelArgs a) {
+#endif
     __shared__ float red1[HasEdit ? k_ref_w * block_sum_slots<2>() : 1];
     __shared__ float red2[k_ref_w * block_sum_slots<Ns + Q * Ns>()];
     __shared__ float red3[k_ref_w * block_sum_slots<Q>()];

@@ -115,7 +115,8 @@ __device__ __forceinline__ void gates_l2_body(const gate::Args& a, int g, int ra
     constexpr int k_cpc = k_h / B;
     constexpr int k_c_iters = k_cpc / k_l2_grps;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
-    constexpr int k_batch = PreNormBf16 && B == 16 && M % 2 == 0 ? 2 : M;
+    constexpr int k_batch = PreNormBf16 && B == 16 && M == 2 ? 1 :
+                            PreNormBf16 && B == 16 && M % 2 == 0 ? 2 : M;
 #else
     constexpr int k_batch = M;
 #endif
@@ -421,7 +422,11 @@ __device__ __forceinline__ void gates_l2_body(const gate::Args& a, int g, int ra
 }
 
 template <int B, int M, l2::Evict Evict, weights::DenseFormat Fmt>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+__global__ void __launch_bounds__(k_l2_nt, ((B >= 32 && M != 8) || M <= 1) ? 2 : 1)
+#else
 __global__ void __launch_bounds__(k_l2_nt, (B >= 32 || M <= 1) ? 2 : 1)
+#endif
 gates_l2_fused_kernel(gate::Args a, uint32_t* __restrict__ counters) {
     __shared__ __align__(16) float gall[M][k_gate_rank];
     __shared__ float red[k_l2_nw * 32];
