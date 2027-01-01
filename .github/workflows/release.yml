@@ -13,18 +13,11 @@ jobs:
   build:
     name: Build (${{ matrix.os_label }} · ${{ matrix.cuda_tag }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 150
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-22.04
-            os_label: linux-x86_64
-            cuda_tag: cu134
-            cuda_ver: "13.4"
-            cuda_pkg: "13-4"
-            cuda_major: "13"
-            l2_hints: "true"
           - runner: ubuntu-22.04
             os_label: linux-x86_64
             cuda_tag: cu128
@@ -32,16 +25,6 @@ jobs:
             cuda_pkg: "12-8"
             cuda_major: "12"
             l2_hints: "false"
-          - runner: windows-2022
-            os_label: windows-x86_64
-            cuda_tag: cu134
-            cuda_ver: "13.4"
-            cuda_major: "13"
-            cuda_env_suffix: "V13_4"
-            win_installer_url: "https://developer.download.nvidia.com/compute/cuda/13.4.3/network_installers/cuda_13.4.3_windows_x86_64_network.exe"
-            win_installer_args: "-s nvcc_13.4 crt_13.4 nvvm_13.4 cudart_13.4 cublas_13.4 cublas_dev_13.4"
-            win_dll_subdir: 'bin\x64'
-            l2_hints: "true"
           - runner: windows-2022
             os_label: windows-x86_64
             cuda_tag: cu128
@@ -140,7 +123,7 @@ jobs:
         with:
           arch: x64
 
-      - name: Configure CMake (fatbin sm_86;sm_89;sm_120)
+      - name: Configure CMake (Turing sm_75)
         shell: bash
         run: |
           set -euo pipefail
@@ -163,7 +146,7 @@ jobs:
           fi
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CUDA_ARCHITECTURES="86;89;120" \
+            -DCMAKE_CUDA_ARCHITECTURES="75-real" \
             -DSEPPIA_WARNINGS_AS_ERRORS=ON \
             -DSEPPIA_BUILD_TESTS=ON \
             -DSEPPIA_BUILD_CLI=ON \
@@ -173,7 +156,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cmake --build build --target seppia seppia_cpu_tests --parallel
+          cmake --build build --target seppia seppia_cpu_tests --parallel 1
           if [[ "${RUNNER_OS}" == "Linux" ]]; then
             ccache -s
           fi
@@ -312,9 +295,8 @@ jobs:
           files: release-assets/*
           generate_release_notes: true
           body: |
-            ### CUDA Builds
+            ### Seppia Turing
 
-            - **`cu134` (recommended, NVIDIA driver CUDA 13.0+ / R580+):** `seppia-linux-x86_64-cu134.tar.gz` and `seppia-windows-x86_64-cu134.zip` — built with CUDA 13.4 (`L2::cache_hint` enabled).
-            - **`cu128` (fallback, NVIDIA driver CUDA 12.8+ / R570+):** `seppia-linux-x86_64-cu128.tar.gz` and `seppia-windows-x86_64-cu128.zip`. Unsuffixed legacy archives (`seppia-linux-x86_64.tar.gz`, `seppia-windows-x86_64.zip`) alias `cu128` for backwards compatibility.
-
-            `install.sh` and `install.ps1` inspect `nvidia-smi` and select `cu134` or `cu128` automatically (override with `SEPPIA_CUDA=cu134|cu128`).
+            Linux and Windows x86-64 builds target NVIDIA Turing (SM75) only.
+            Both archives use CUDA 12.8. For RTX 30, 40 or 50 series GPUs,
+            use [upstream Seppia](https://github.com/sfumato-ai/seppia).

@@ -19,13 +19,13 @@
     },
     {
       "name": "dev",
-      "displayName": "RTX 3090 + RTX 4090 + RTX 5090 (sm_86, sm_89, sm_120) with tests",
+      "displayName": "Turing (sm_75) with tests",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/dev",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "SEPPIA_ENABLE_CUDA": "ON",
-        "CMAKE_CUDA_ARCHITECTURES": "86;89;120",
+        "CMAKE_CUDA_ARCHITECTURES": "75-real",
         "SEPPIA_BUILD_TESTS": "ON",
         "SEPPIA_BUILD_CLI": "ON"
       }
@@ -33,61 +33,16 @@
     {
       "name": "sm75",
       "inherits": "dev",
-      "displayName": "Experimental Turing CLI (sm_75)",
+      "displayName": "Turing CLI (sm_75)",
       "binaryDir": "${sourceDir}/build/sm75",
       "cacheVariables": {
-        "CMAKE_CUDA_ARCHITECTURES": "75"
-      }
-    },
-    {
-      "name": "sm80",
-      "inherits": "dev",
-      "displayName": "A100 (sm_80)",
-      "binaryDir": "${sourceDir}/build/sm80",
-      "cacheVariables": {
-        "CMAKE_CUDA_ARCHITECTURES": "80"
-      }
-    },
-    {
-      "name": "sm86",
-      "inherits": "dev",
-      "displayName": "RTX 3090 (sm_86)",
-      "binaryDir": "${sourceDir}/build/sm86",
-      "cacheVariables": {
-        "CMAKE_CUDA_ARCHITECTURES": "86"
-      }
-    },
-    {
-      "name": "sm89",
-      "inherits": "dev",
-      "displayName": "RTX 4090 (sm_89)",
-      "binaryDir": "${sourceDir}/build/sm89",
-      "cacheVariables": {
-        "CMAKE_CUDA_ARCHITECTURES": "89"
-      }
-    },
-    {
-      "name": "sm120",
-      "inherits": "dev",
-      "displayName": "RTX 5090 (sm_120 / sm_120a)",
-      "binaryDir": "${sourceDir}/build/sm120",
-      "cacheVariables": {
-        "CMAKE_CUDA_ARCHITECTURES": "120"
-      }
-    },
-    {
-      "name": "sm121",
-      "inherits": "dev",
-      "displayName": "DGX Spark GB10 (sm_121 / sm_121a)",
-      "binaryDir": "${sourceDir}/build/sm121",
-      "cacheVariables": {
-        "CMAKE_CUDA_ARCHITECTURES": "121"
+        "CMAKE_CUDA_ARCHITECTURES": "75-real"
       }
     },
     {
       "name": "release",
       "inherits": "dev",
-      "displayName": "Release build (sm_86, sm_89, sm_120, CLI only)",
+      "displayName": "Release build (sm_75, CLI only)",
       "binaryDir": "${sourceDir}/build/release",
       "cacheVariables": {
         "SEPPIA_BUILD_TESTS": "OFF"
@@ -134,26 +89,6 @@
       "configurePreset": "sm75",
       "targets": ["seppia"],
       "jobs": 2
-    },
-    {
-      "name": "sm80",
-      "configurePreset": "sm80"
-    },
-    {
-      "name": "sm86",
-      "configurePreset": "sm86"
-    },
-    {
-      "name": "sm89",
-      "configurePreset": "sm89"
-    },
-    {
-      "name": "sm120",
-      "configurePreset": "sm120"
-    },
-    {
-      "name": "sm121",
-      "configurePreset": "sm121"
     },
     {
       "name": "release",

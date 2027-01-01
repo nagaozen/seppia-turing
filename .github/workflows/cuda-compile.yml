@@ -11,11 +11,12 @@ on:
       - "include/**"
       - "tests/l0/**"
       - "CMakeLists.txt"
+      - "CMakePresets.json"
       - "cmake/**"
       - "scripts/check_spills.py"
       - ".github/workflows/cuda-compile.yml"
   push:
-    branches: [main]
+    branches: [turing]
     paths:
       - "src/**/*.cu"
       - "src/**/*.cuh"
@@ -25,6 +26,7 @@ on:
       - "include/**"
       - "tests/l0/**"
       - "CMakeLists.txt"
+      - "CMakePresets.json"
       - "cmake/**"
       - "scripts/check_spills.py"
       - ".github/workflows/cuda-compile.yml"
@@ -41,65 +43,20 @@ jobs:
   linux-cuda:
     name: Linux CUDA ${{ matrix.cuda_ver }} (${{ matrix.label }})
     runs-on: ubuntu-22.04
-    timeout-minutes: 75
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
         include:
-          - cuda_tag: "cu134"
-            cuda_ver: "13.4"
-            cuda_pkg: "13-4"
-            label: "sm_86 seppia + strict spills"
-            cache_tag: "sm86"
-            archs: "86"
-            build_tests: "OFF"
-            build_targets: "seppia"
-            spill_flag: "--strict-hot"
-          - cuda_tag: "cu134"
-            cuda_ver: "13.4"
-            cuda_pkg: "13-4"
-            label: "sm_89 CLI + tests + strict spills"
-            cache_tag: "sm89"
-            archs: "89"
-            build_tests: "ON"
-            build_targets: ""
-            spill_flag: "--strict-hot"
-          - cuda_tag: "cu134"
-            cuda_ver: "13.4"
-            cuda_pkg: "13-4"
-            label: "sm_120 seppia + arch tests + strict spills"
-            cache_tag: "sm120"
-            archs: "120"
-            build_tests: "ON"
-            build_targets: "seppia test_nvfp4_mma_probe_120a test_kernels_attn_seal"
-            spill_flag: "--strict-hot"
           - cuda_tag: "cu128"
             cuda_ver: "12.8"
             cuda_pkg: "12-8"
-            label: "sm_86 seppia + strict spills"
-            cache_tag: "sm86"
-            archs: "86"
-            build_tests: "OFF"
-            build_targets: "seppia"
             spill_flag: "--strict-hot"
-          - cuda_tag: "cu128"
-            cuda_ver: "12.8"
-            cuda_pkg: "12-8"
-            label: "sm_89 CLI + tests + strict spills"
-            cache_tag: "sm89"
-            archs: "89"
+            label: "SM75 CLI, Turing tests and strict spills"
+            cache_tag: "sm75"
+            archs: "75-real"
             build_tests: "ON"
-            build_targets: ""
-            spill_flag: "--strict-hot"
-          - cuda_tag: "cu128"
-            cuda_ver: "12.8"
-            cuda_pkg: "12-8"
-            label: "sm_120 seppia + arch tests + strict spills"
-            cache_tag: "sm120"
-            archs: "120"
-            build_tests: "ON"
-            build_targets: "seppia test_nvfp4_mma_probe_120a test_kernels_attn_seal"
-            spill_flag: "--strict-hot"
+            build_targets: "seppia test_kernels_sm75_kquant test_kernels_q8_tc_gemm test_sm75_spill"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -176,9 +133,9 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -n "${{ matrix.build_targets }}" ]]; then
-            cmake --build build --target ${{ matrix.build_targets }} --parallel
+            cmake --build build --target ${{ matrix.build_targets }} --parallel 1
           else
-            cmake --build build --parallel
+            cmake --build build --parallel 1
           fi
           ccache -s
 
@@ -194,26 +151,28 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/check_spills.py build ${{ matrix.spill_flag }} --json build/spills.json
+          python3 scripts/check_spills.py build ${{ matrix.spill_flag }} --all --json build/spills.json
+
+      - name: Archive SM75 SASS report
+        if: always() && hashFiles('build/spills.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: sm75-spills
+          path: build/spills.json
 
   windows-cu128:
     name: Windows MSVC 2022 + CUDA 12.8 (${{ matrix.label }})
     runs-on: windows-2022
-    timeout-minutes: 90
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
         include:
-          - label: "sm_89 CLI + all tests"
-            cache_tag: "sm89"
-            archs: "89"
+          - label: "SM75 CLI and Turing tests"
+            cache_tag: "sm75"
+            archs: "75-real"
             build_tests: "ON"
-            build_targets: ""
-          - label: "sm_120 seppia + 120a probe"
-            cache_tag: "sm120"
-            archs: "120"
-            build_tests: "ON"
-            build_targets: "seppia test_nvfp4_mma_probe_120a"
+            build_targets: "seppia test_kernels_sm75_kquant test_kernels_q8_tc_gemm test_sm75_spill"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -285,9 +244,9 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -n "${{ matrix.build_targets }}" ]]; then
-            cmake --build build --target ${{ matrix.build_targets }} --parallel
+            cmake --build build --target ${{ matrix.build_targets }} --parallel 1
           else
-            cmake --build build --parallel
+            cmake --build build --parallel 1
           fi
 
       - name: Show sccache stats & stop server
