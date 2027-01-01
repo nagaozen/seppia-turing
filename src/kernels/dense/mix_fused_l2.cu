@@ -150,7 +150,13 @@ __device__ __forceinline__ void gates_l2_body(const gate::Args& a, int g, int ra
         wdh[r] = Traits::template load8<Evict>(a.w_down, row_off + col, wpol);
         wdm[r] = Traits::template load8<Evict>(a.w_down, row_off + k_h + col, wpol);
     }
-    if constexpr (PreNormBf16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    // Keep forget/gain fragments out of the paired gate reduction on SM75.
+    constexpr bool k_early_fg = PreNormBf16 && !(B == 16 && M == 2 && !FuseRouter);
+#else
+    constexpr bool k_early_fg = PreNormBf16;
+#endif
+    if constexpr (k_early_fg) {
 #pragma unroll
         for (int it = 0; it < k_pf; ++it) {
             const int c = c_base + it * k_l2_grps + grp;
@@ -289,7 +295,8 @@ __device__ __forceinline__ void gates_l2_body(const gate::Args& a, int g, int ra
                 *cnt_prod = 0u;
             }
         }
-    } else {
+    }
+    if constexpr (!k_early_fg) {
 #pragma unroll
         for (int it = 0; it < k_pf; ++it) {
             const int c = c_base + it * k_l2_grps + grp;
