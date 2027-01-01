@@ -82,6 +82,24 @@ __device__ __forceinline__ void load_kv_fp8_to_smem(uint16_t* dst, const void* s
         if constexpr (ToF16) return fp8x::e4m3x2_to_f16x2(pair);
         else return fp8x::e4m3x2_to_bf16x2(pair);
     };
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    // Expand one 8-byte chunk at a time to bound software FP8 conversion state.
+    static_assert((k_bk * k_dch) % k_pf_nt == 0);
+#pragma unroll 1
+    for (int u = 0; u < (k_bk * k_dch) / k_pf_nt; ++u) {
+        const int id = tid + u * k_pf_nt;
+        const int row = id / k_dch;
+        const int c = id % k_dch;
+        const int j = j0 + row;
+        uint2 raw = make_uint2(0u, 0u);
+        if (j < kv_len) {
+            raw = __ldg(reinterpret_cast<const uint2*>(
+                ptr + static_cast<std::size_t>(j) * k_conv_c + g * k_d + c * 8));
+        }
+        *reinterpret_cast<uint4*>(dst + swizzle_chunk<k_dch>(row, c)) = make_uint4(
+            cvt(raw.x & 0xFFFFu), cvt(raw.x >> 16), cvt(raw.y & 0xFFFFu), cvt(raw.y >> 16));
+    }
+#else
 #pragma unroll
     for (int u = 0; u < (k_bk * (k_d / 16)) / k_pf_nt; ++u) {
         const int id = tid + u * k_pf_nt;
@@ -98,6 +116,7 @@ __device__ __forceinline__ void load_kv_fp8_to_smem(uint16_t* dst, const void* s
         *reinterpret_cast<uint4*>(dst + swizzle_chunk<k_dch>(row, 2 * c + 1)) = make_uint4(
             cvt(raw.z & 0xFFFFu), cvt(raw.z >> 16), cvt(raw.w & 0xFFFFu), cvt(raw.w >> 16));
     }
+#endif
 }
 
 __device__ __forceinline__ void stage_rp_tile(PrefillSmem& s, const float* rp_ptr, int d_cta,

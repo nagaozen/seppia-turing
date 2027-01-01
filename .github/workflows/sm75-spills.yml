@@ -1,0 +1,201 @@
+name: SM75 spill audit
+on:
+  push:
+    branches: [checks/spills-061b87ec]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux-cuda:
+    name: Linux CUDA ${{ matrix.cuda_ver }} (${{ matrix.label }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cuda_tag: "cu128"
+            cuda_ver: "12.8"
+            cuda_pkg: "12-8"
+            label: "sm_75 CLI + strict spills"
+            cache_tag: "sm75"
+            archs: "75"
+            build_tests: "ON"
+            build_targets: "seppia test_kernels_sm75_kquant test_kernels_q8_tc_gemm test_spill_moe_host"
+            spill_flag: "--strict-hot"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Install toolchain (g++-13, Ninja, ccache 4.10.2, CUDA ${{ matrix.cuda_ver }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=10 update
+          sudo apt-get -o Acquire::Retries=10 install -y software-properties-common ninja-build curl ca-certificates gnupg xz-utils libsqlite3-0
+          sudo add-apt-repository -y -n ppa:ubuntu-toolchain-r/test
+          curl -fsSL https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb -o /tmp/cuda-keyring.deb
+          sudo dpkg -i /tmp/cuda-keyring.deb
+          for attempt in 1 2 3 4 5; do
+            sudo apt-get -o Acquire::Retries=10 update && sudo apt-get -o Acquire::Retries=10 install -y --fix-missing \
+              g++-13 gcc-13 \
+              "cuda-nvcc-${{ matrix.cuda_pkg }}" \
+              "cuda-cuobjdump-${{ matrix.cuda_pkg }}" \
+              "cuda-nvdisasm-${{ matrix.cuda_pkg }}" \
+              "cuda-cudart-dev-${{ matrix.cuda_pkg }}" \
+              "libcublas-dev-${{ matrix.cuda_pkg }}" && break
+            if [[ "${attempt}" -eq 5 ]]; then
+              echo "apt failed after 5 attempts" >&2
+              exit 1
+            fi
+            echo "apt attempt ${attempt} failed, retrying in 15s..." >&2
+            sleep 15
+          done
+          curl -fsSL https://github.com/ccache/ccache/releases/download/v4.10.2/ccache-4.10.2-linux-x86_64.tar.xz -o /tmp/ccache.tar.xz
+          tar -xf /tmp/ccache.tar.xz -C /tmp
+          sudo install -m 0755 /tmp/ccache-4.10.2-linux-x86_64/ccache /usr/local/bin/ccache
+          ccache --version
+          "/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvcc" --version
+          "/usr/local/cuda-${{ matrix.cuda_ver }}/bin/cuobjdump" --version
+          "/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvdisasm" --version
+          echo "/usr/local/cuda-${{ matrix.cuda_ver }}/bin" >> "$GITHUB_PATH"
+          echo "CC=gcc-13" >> "$GITHUB_ENV"
+          echo "CXX=g++-13" >> "$GITHUB_ENV"
+          echo "CUDAHOSTCXX=g++-13" >> "$GITHUB_ENV"
+          echo "CUDACXX=/usr/local/cuda-${{ matrix.cuda_ver }}/bin/nvcc" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "$GITHUB_ENV"
+          echo "CCACHE_NOHASHDIR=true" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPRESSION=true" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_ctime,include_file_mtime,locale" >> "$GITHUB_ENV"
+
+      - name: Restore ccache
+        id: ccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: cuda-compile-v2-linux-${{ matrix.cuda_tag }}-${{ matrix.cache_tag }}-${{ github.sha }}
+          restore-keys: |
+            cuda-compile-v2-linux-${{ matrix.cuda_tag }}-${{ matrix.cache_tag }}-
+
+      - name: Configure CMake (${{ matrix.archs }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          ccache -z
+          ccache --max-size=4G
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.archs }}" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache \
+            -DSEPPIA_WARNINGS_AS_ERRORS=ON \
+            -DSEPPIA_BUILD_TESTS=${{ matrix.build_tests }} \
+            -DSEPPIA_BUILD_CLI=ON
+
+      - name: Add compiler headroom on the ephemeral runner
+        run: |
+          free -h
+          df -h .
+          if [ "$(df --output=avail -k . | tail -1)" -gt 12582912 ]; then
+            sudo fallocate -l 6G /swap-build
+            sudo chmod 600 /swap-build
+            sudo mkswap /swap-build
+            sudo swapon /swap-build || echo 'Additional swap unavailable'
+          fi
+          free -h
+      - name: Recheck all 110 historical spills
+        run: |
+          cat > baseline.json <<'EOF'
+          [["sm_75","seppia::kernels::dense::gates_fused_kernel<16, 2, false, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/gates.cu.o"],["sm_75","seppia::kernels::dense::gates_fused_kernel<16, 2, false, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/gates.cu.o"],["sm_75","seppia::models::qwen4::kernels_q4::hc_up_pre_mix_bf16_kernel","CMakeFiles/seppia_model_qwen4.dir/src/models/qwen4/kernels/hc_cluster.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<3, 3, 16, 8, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<3, 3, 16, 8, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<4, 3, 16, 8, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<4, 3, 16, 8, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<2, 1, 16, 8, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<2, 1, 16, 8, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<3, 1, 16, 8, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<3, 1, 16, 8, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<4, 1, 16, 8, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<4, 1, 16, 8, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<3, 3, 16, 6, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<3, 3, 16, 6, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<4, 3, 16, 6, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<4, 3, 16, 6, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<2, 1, 16, 6, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<2, 1, 16, 6, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<3, 1, 16, 6, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<3, 1, 16, 6, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<4, 1, 16, 6, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<4, 1, 16, 6, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<3, 3, 16, 4, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<3, 3, 16, 4, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<4, 3, 16, 4, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<4, 3, 16, 4, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<2, 1, 16, 4, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<2, 1, 16, 4, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<3, 1, 16, 4, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<3, 1, 16, 4, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<4, 1, 16, 4, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<4, 1, 16, 4, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::attn::gqa_seal_step_slots_kernel<2, 256>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_pack_paged.cu.o"],["sm_75","seppia::kernels::attn::gqa_seal_step_slots_kernel<2, 128>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_pack_paged.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<3, 3, 16, 2, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<3, 3, 16, 2, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<4, 3, 16, 2, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<4, 3, 16, 2, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<2, 1, 16, 2, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<2, 1, 16, 2, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<3, 1, 16, 2, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<3, 1, 16, 2, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<4, 1, 16, 2, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::mix_pair_gates_kernel<4, 1, 16, 2, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::attn::gqa_decode_paged_dense_m_kernel<seppia::kernels::attn::detail::GqaFmtTag<(seppia::kernels::attn::detail::GqaKvKind)3, 2, 2>, 256>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_decode_paged.cu.o"],["sm_75","seppia::kernels::attn::gqa_decode_paged_dense_m_kernel<seppia::kernels::attn::detail::GqaFmtTag<(seppia::kernels::attn::detail::GqaKvKind)3, 4, 2>, 256>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_decode_paged.cu.o"],["sm_75","seppia::kernels::attn::gqa_decode_paged_dense_m_kernel<seppia::kernels::attn::detail::GqaFmtTag<(seppia::kernels::attn::detail::GqaKvKind)3, 4, 4>, 256>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_decode_paged.cu.o"],["sm_75","seppia::kernels::attn::detail::gqa_decode_tc_dense_m_kernel<seppia::kernels::attn::detail::GqaFmtTag<(seppia::kernels::attn::detail::GqaKvKind)3, 2, 2>, 256>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_decode_tc.cu.o"],["sm_75","seppia::kernels::attn::detail::gqa_decode_tc_dense_m_kernel<seppia::kernels::attn::detail::GqaFmtTag<(seppia::kernels::attn::detail::GqaKvKind)3, 3, 3>, 256>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_decode_tc.cu.o"],["sm_75","seppia::kernels::attn::detail::gqa_decode_tc_dense_m_kernel<seppia::kernels::attn::detail::GqaFmtTag<(seppia::kernels::attn::detail::GqaKvKind)3, 4, 2>, 256>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_decode_tc.cu.o"],["sm_75","seppia::kernels::attn::detail::gqa_decode_tc_dense_m_kernel<seppia::kernels::attn::detail::GqaFmtTag<(seppia::kernels::attn::detail::GqaKvKind)3, 4, 4>, 256>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_decode_tc.cu.o"],["sm_75","seppia::kernels::attn::detail::i8tc::gqa_prefill_sparse_grouped_u8_i8tc_kernel","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_prefill_sparse.cu.o"],["sm_75","seppia::kernels::attn::gqa_decode_paged_dense_m_kernel<seppia::kernels::attn::detail::GqaFmtTag<(seppia::kernels::attn::detail::GqaKvKind)3, 3, 3>, 256>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_decode_paged.cu.o"],["sm_75","seppia::kernels::attn::gqa_decode_paged_dense_m_kernel<seppia::kernels::attn::detail::GqaFmtTag<(seppia::kernels::attn::detail::GqaKvKind)2, 0, 0>, 256>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_decode_paged.cu.o"],["sm_75","seppia::kernels::attn::detail::gqa_decode_tc_dense_m_kernel<seppia::kernels::attn::detail::GqaFmtTag<(seppia::kernels::attn::detail::GqaKvKind)2, 0, 0>, 256>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_decode_tc.cu.o"],["sm_75","seppia::kernels::attn::gqa_decode_paged_dense_m_kernel<seppia::kernels::attn::detail::GqaFmtTag<(seppia::kernels::attn::detail::GqaKvKind)1, 0, 0>, 256>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_decode_paged.cu.o"],["sm_75","seppia::kernels::attn::detail::prefill_attn_kernel<true, false, false>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/prefill.cu.o"],["sm_75","seppia::kernels::attn::detail::gqa_decode_tc_dense_m_kernel<seppia::kernels::attn::detail::GqaFmtTag<(seppia::kernels::attn::detail::GqaKvKind)1, 0, 0>, 256>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_decode_tc.cu.o"],["sm_75","seppia::kernels::moe::detail::portable::moe_down_16_4wred_kernel<2304, 1152, 128, 1, true, (seppia::kernels::l2::Evict)0, false>","CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/down.cu.o"],["sm_75","seppia::kernels::moe::detail::portable::moe_down_16_4wred_kernel<2304, 1152, 128, 1, true, (seppia::kernels::l2::Evict)0, true>","CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/down.cu.o"],["sm_75","seppia::kernels::moe::detail::portable::moe_down_16_4wred_kernel<2304, 1152, 128, 1, true, (seppia::kernels::l2::Evict)1, false>","CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/down.cu.o"],["sm_75","seppia::kernels::moe::detail::portable::moe_down_16_4wred_kernel<2304, 1152, 128, 1, true, (seppia::kernels::l2::Evict)1, true>","CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/down.cu.o"],["sm_75","seppia::kernels::attn::detail::gqa_decode_tc_dense_m_kernel<seppia::kernels::attn::detail::GqaFmtTag<(seppia::kernels::attn::detail::GqaKvKind)0, 0, 0>, 256>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_decode_tc.cu.o"],["sm_75","seppia::kernels::attn::detail::lb_prefill_kernel<seppia::kernels::attn::detail::KvCodec<(seppia::kv::Format)2>, true, 384>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/prefill_lb.cu.o"],["sm_75","seppia::kernels::moe::detail::portable::moe_down_16_4wred_kernel<2304, 1152, 128, 2, true, (seppia::kernels::l2::Evict)0, false>","CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/down.cu.o"],["sm_75","seppia::kernels::moe::detail::portable::moe_down_16_4wred_kernel<2304, 1152, 128, 2, true, (seppia::kernels::l2::Evict)0, true>","CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/down.cu.o"],["sm_75","seppia::kernels::moe::detail::portable::moe_down_16_4wred_kernel<2304, 1152, 128, 2, true, (seppia::kernels::l2::Evict)1, false>","CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/down.cu.o"],["sm_75","seppia::kernels::moe::detail::portable::moe_down_16_4wred_kernel<2304, 1152, 128, 2, true, (seppia::kernels::l2::Evict)1, true>","CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/down.cu.o"],["sm_75","seppia::kernels::attn::gqa_decode_paged_dense_m_kernel<seppia::kernels::attn::detail::GqaFmtTag<(seppia::kernels::attn::detail::GqaKvKind)0, 0, 0>, 256>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_decode_paged.cu.o"],["sm_75","seppia::dflash2::kernels::int4_g32_gemv_bf16_kernel<8, false, 3, (seppia::kernels::l2::Evict)0>","CMakeFiles/seppia_models_common.dir/src/models/common/dflash2/kernels/gemv.cu.o"],["sm_75","seppia::dflash2::kernels::int4_g32_gemv_bf16_kernel<8, false, 3, (seppia::kernels::l2::Evict)1>","CMakeFiles/seppia_models_common.dir/src/models/common/dflash2/kernels/gemv.cu.o"],["sm_75","seppia::dflash2::kernels::int4_gemv_swiglu_bf16_kernel<4, 2, false, (seppia::kernels::l2::Evict)0>","CMakeFiles/seppia_models_common.dir/src/models/common/dflash2/kernels/gemv.cu.o"],["sm_75","seppia::dflash2::kernels::int4_gemv_swiglu_bf16_kernel<4, 2, false, (seppia::kernels::l2::Evict)1>","CMakeFiles/seppia_models_common.dir/src/models/common/dflash2/kernels/gemv.cu.o"],["sm_75","seppia::kernels::dense::gates_l2_fused_kernel<32, 8, (seppia::kernels::l2::Evict)0, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::kernels::dense::gates_l2_fused_kernel<32, 8, (seppia::kernels::l2::Evict)1, (seppia::weights::DenseFormat)2>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o"],["sm_75","seppia::dflash2::kernels::int4_g32_gemv_bf16_kernel<8, false, 2, (seppia::kernels::l2::Evict)0>","CMakeFiles/seppia_models_common.dir/src/models/common/dflash2/kernels/gemv.cu.o"],["sm_75","seppia::dflash2::kernels::int4_g32_gemv_bf16_kernel<8, false, 2, (seppia::kernels::l2::Evict)1>","CMakeFiles/seppia_models_common.dir/src/models/common/dflash2/kernels/gemv.cu.o"],["sm_75","seppia::kernels::attn::detail::prefill_attn_kernel<true, true, true>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/prefill.cu.o"],["sm_75","seppia::kernels::attn::gqa_prefill_dense_tc_kernel<seppia::kernels::attn::detail::GqaFmtTag<(seppia::kernels::attn::detail::GqaKvKind)0, 0, 0>, 256, false>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_prefill.cu.o"],["sm_75","seppia::dflash2::kernels::int4_gemv_swiglu_bf16_kernel<8, 1, true, (seppia::kernels::l2::Evict)0>","CMakeFiles/seppia_models_common.dir/src/models/common/dflash2/kernels/gemv.cu.o"],["sm_75","seppia::dflash2::kernels::int4_gemv_swiglu_bf16_kernel<8, 1, true, (seppia::kernels::l2::Evict)1>","CMakeFiles/seppia_models_common.dir/src/models/common/dflash2/kernels/gemv.cu.o"],["sm_75","seppia::kernels::dense::s8tc_gated_mix_kernel<(seppia::weights::DenseFormat)12, 2, (seppia::kernels::l2::Evict)0, 16>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/s8tc_fused.cu.o"],["sm_75","seppia::kernels::dense::s8tc_gated_mix_kernel<(seppia::weights::DenseFormat)12, 2, (seppia::kernels::l2::Evict)1, 16>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/s8tc_fused.cu.o"],["sm_75","seppia::kernels::dense::mix_kernel<1, 4, true, true>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix.cu.o"],["sm_75","seppia::kernels::moe::detail::portable::moe_up_nvfp4_bf16tc_decode_kernel<false, false, (seppia::kernels::l2::Evict)0>","CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/nvfp4_bf16tc.cu.o"],["sm_75","seppia::kernels::moe::detail::portable::moe_up_nvfp4_bf16tc_decode_kernel<false, false, (seppia::kernels::l2::Evict)1>","CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/nvfp4_bf16tc.cu.o"],["sm_75","seppia::kernels::moe::detail::portable::moe_up_nvfp4_bf16tc_decode_kernel<false, true, (seppia::kernels::l2::Evict)0>","CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/nvfp4_bf16tc.cu.o"],["sm_75","seppia::kernels::moe::detail::portable::moe_up_nvfp4_bf16tc_decode_kernel<false, true, (seppia::kernels::l2::Evict)1>","CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/nvfp4_bf16tc.cu.o"],["sm_75","seppia::kernels::moe::detail::portable::moe_up_nvfp4_bf16tc_decode_kernel<true, false, (seppia::kernels::l2::Evict)0>","CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/nvfp4_bf16tc.cu.o"],["sm_75","seppia::kernels::moe::detail::portable::moe_up_nvfp4_bf16tc_decode_kernel<true, false, (seppia::kernels::l2::Evict)1>","CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/nvfp4_bf16tc.cu.o"],["sm_75","seppia::kernels::moe::detail::portable::moe_up_nvfp4_bf16tc_decode_kernel<true, true, (seppia::kernels::l2::Evict)0>","CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/nvfp4_bf16tc.cu.o"],["sm_75","seppia::kernels::moe::detail::portable::moe_up_nvfp4_bf16tc_decode_kernel<true, true, (seppia::kernels::l2::Evict)1>","CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/nvfp4_bf16tc.cu.o"],["sm_75","seppia::kernels::attn::gqa_prefill_dense_tc_kernel<seppia::kernels::attn::detail::GqaFmtTag<(seppia::kernels::attn::detail::GqaKvKind)0, 0, 0>, 256, true>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_prefill.cu.o"],["sm_75","seppia::kernels::dense::gemv_swiglu_native_kernel<(seppia::weights::DenseFormat)2, 1, (seppia::kernels::l2::Evict)0>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/gemv_swiglu.cu.o"],["sm_75","seppia::kernels::dense::gemv_swiglu_native_kernel<(seppia::weights::DenseFormat)2, 1, (seppia::kernels::l2::Evict)1>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/gemv_swiglu.cu.o"],["sm_75","seppia::dflash2::kernels::int4_g32_gemv_bf16_kernel<16, false, 1, (seppia::kernels::l2::Evict)0>","CMakeFiles/seppia_models_common.dir/src/models/common/dflash2/kernels/gemv.cu.o"],["sm_75","seppia::dflash2::kernels::int4_g32_gemv_bf16_kernel<16, false, 1, (seppia::kernels::l2::Evict)1>","CMakeFiles/seppia_models_common.dir/src/models/common/dflash2/kernels/gemv.cu.o"],["sm_75","seppia::dflash2::kernels::int4_g32_gemv_bf16_kernel<16, true, 1, (seppia::kernels::l2::Evict)0>","CMakeFiles/seppia_models_common.dir/src/models/common/dflash2/kernels/gemv.cu.o"],["sm_75","seppia::dflash2::kernels::int4_g32_gemv_bf16_kernel<16, true, 1, (seppia::kernels::l2::Evict)1>","CMakeFiles/seppia_models_common.dir/src/models/common/dflash2/kernels/gemv.cu.o"],["sm_75","seppia::models::qwen4::kernels_q4::hc_norm_down_cta_kernel<(seppia::models::qwen4::kernels_q4::InjectMode)1, 4, 4, (seppia::kernels::l2::Evict)0>","CMakeFiles/seppia_model_qwen4.dir/src/models/qwen4/kernels/hc_cluster.cu.o"],["sm_75","seppia::models::qwen4::kernels_q4::hc_norm_down_cta_kernel<(seppia::models::qwen4::kernels_q4::InjectMode)1, 4, 4, (seppia::kernels::l2::Evict)1>","CMakeFiles/seppia_model_qwen4.dir/src/models/qwen4/kernels/hc_cluster.cu.o"],["sm_75","seppia::models::qwen4::kernels_q4::hc_norm_down_cta_kernel<(seppia::models::qwen4::kernels_q4::InjectMode)3, 4, 4, (seppia::kernels::l2::Evict)0>","CMakeFiles/seppia_model_qwen4.dir/src/models/qwen4/kernels/hc_cluster.cu.o"],["sm_75","seppia::models::qwen4::kernels_q4::hc_norm_down_cta_kernel<(seppia::models::qwen4::kernels_q4::InjectMode)3, 4, 4, (seppia::kernels::l2::Evict)1>","CMakeFiles/seppia_model_qwen4.dir/src/models/qwen4/kernels/hc_cluster.cu.o"],["sm_75","seppia::dflash2::kernels::int4_gemv_swiglu_bf16_kernel<8, 2, true, (seppia::kernels::l2::Evict)0>","CMakeFiles/seppia_models_common.dir/src/models/common/dflash2/kernels/gemv.cu.o"],["sm_75","seppia::dflash2::kernels::int4_gemv_swiglu_bf16_kernel<8, 2, true, (seppia::kernels::l2::Evict)1>","CMakeFiles/seppia_models_common.dir/src/models/common/dflash2/kernels/gemv.cu.o"],["sm_75","seppia::kernels::attn::detail::prefill_attn_kernel<true, true, false>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/prefill.cu.o"],["sm_75","seppia::kernels::attn::detail::lb_prefill_kernel<seppia::kernels::attn::detail::KvCodec<(seppia::kv::Format)2>, true, 320>","CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/prefill_lb.cu.o"],["sm_75","seppia::kernels::dense::s8tc_gated_mix_kernel<(seppia::weights::DenseFormat)13, 2, (seppia::kernels::l2::Evict)0, 16>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/s8tc_fused.cu.o"],["sm_75","seppia::kernels::dense::s8tc_gated_mix_kernel<(seppia::weights::DenseFormat)13, 2, (seppia::kernels::l2::Evict)1, 16>","CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/s8tc_fused.cu.o"]]
+          EOF
+          cat > compare.py <<'EOF'
+          import json, os, sys
+          from pathlib import Path
+          report = json.loads(Path(sys.argv[1]).read_text())
+          baseline = {tuple(x) for x in json.loads(Path('baseline.json').read_text())}
+          def key(r):
+              return r['arch'], r['name'], r['file']
+          seen = {key(r) for r in report['all'] if not r['sass_unknown']}
+          hot = {key(r) for r in report['spills'] if r['hot']}
+          if sys.argv[1] != 'merged.json':
+              prior = {key(r) for r in json.loads(Path('merged.json').read_text())['spills'] if r['hot']}
+              for name in sorted((prior & seen) - hot):
+                  print('Cleared', name)
+              for name in sorted(hot - prior):
+                  print('New', name)
+              if prior - seen:
+                  raise SystemExit('Merged spills missing from inspection')
+          clean = (baseline & seen) - hot
+          missing = baseline - seen
+          summary = (f"**{sys.argv[1]}** — {len(clean)}/110 confirmed clean, "
+                     f"{len(hot & baseline)} still hot, {len(missing)} unverified, "
+                     f"{len(hot - baseline)} new hot. Total hot {report['hot_spill_count']} "
+                     f"across {report['total_entries']} entries in {report['targets']} objects.")
+          print(summary)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as log:
+              print(summary, file=log)
+              print(file=log)
+          for item in sorted(missing):
+              print('Unverified', item)
+          if missing or report['uninspected']:
+              raise SystemExit('Incomplete inspection')
+          EOF
+          git restore --source=HEAD^ --worktree -- src/kernels/attn/gqa_prefill_device.cuh src/kernels/attn/prefill.cu src/kernels/attn/prefill_lb.cu src/models/qwen4/kernels/hc_cluster.cu src/kernels/dense/mix_fused_l2.cu
+          ninja -C build -j1 CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/gates.cu.o CMakeFiles/seppia_model_qwen4.dir/src/models/qwen4/kernels/hc_cluster.cu.o CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_pack_paged.cu.o CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_decode_paged.cu.o CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_decode_tc.cu.o CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_prefill_sparse.cu.o CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/prefill.cu.o CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/down.cu.o CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/prefill_lb.cu.o CMakeFiles/seppia_models_common.dir/src/models/common/dflash2/kernels/gemv.cu.o CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_prefill.cu.o CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/s8tc_fused.cu.o CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix.cu.o CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/nvfp4_bf16tc.cu.o CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/gemv_swiglu.cu.o
+          python3 scripts/check_spills.py build --all --json merged.json > merged.md
+          python3 compare.py merged.json
+          grep -F 'FAIL(hot)' merged.md || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: merged-objects
+          path: merged.*
+      - name: Rebuild with SM75 candidates
+        run: |
+          git restore --source=HEAD --worktree -- src/kernels/attn/gqa_prefill_device.cuh src/kernels/attn/prefill.cu src/kernels/attn/prefill_lb.cu src/models/qwen4/kernels/hc_cluster.cu src/kernels/dense/mix_fused_l2.cu
+          ninja -C build -j1 CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/gates.cu.o CMakeFiles/seppia_model_qwen4.dir/src/models/qwen4/kernels/hc_cluster.cu.o CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix_fused_l2.cu.o CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_pack_paged.cu.o CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_decode_paged.cu.o CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_decode_tc.cu.o CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_prefill_sparse.cu.o CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/prefill.cu.o CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/down.cu.o CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/prefill_lb.cu.o CMakeFiles/seppia_models_common.dir/src/models/common/dflash2/kernels/gemv.cu.o CMakeFiles/seppia_kernels_attn.dir/src/kernels/attn/gqa_prefill.cu.o CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/s8tc_fused.cu.o CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/mix.cu.o CMakeFiles/seppia_kernels_moe.dir/src/kernels/moe/nvfp4_bf16tc.cu.o CMakeFiles/seppia_kernels_dense.dir/src/kernels/dense/gemv_swiglu.cu.o
+          python3 scripts/check_spills.py build --all --json targeted.json > targeted.md
+          python3 compare.py targeted.json
+          grep -F 'FAIL(hot)' targeted.md || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: historical-objects
+          path: targeted.*
+      - name: Build targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build --target test_kernels_sm75_kquant --parallel 1
+          if [[ -n "${{ matrix.build_targets }}" ]]; then
+            cmake --build build --target ${{ matrix.build_targets }} --parallel 1
+          else
+            cmake --build build --parallel 1
+          fi
+          ccache -s
+
+      - name: Save ccache
+        if: ${{ !cancelled() && steps.ccache-restore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: cuda-compile-v2-linux-${{ matrix.cuda_tag }}-${{ matrix.cache_tag }}-${{ github.sha }}
+
+      - name: Static SASS register spill check
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=0
+          python3 scripts/check_spills.py build --strict-hot --all --json full.json > full.md || status=$?
+          grep -F 'FAIL(hot)' full.md || true
+          python3 compare.py full.json
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: full-audit
+          path: full.*

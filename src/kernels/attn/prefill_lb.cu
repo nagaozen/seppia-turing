@@ -202,6 +202,20 @@ __global__ void __launch_bounds__(Nt, 1) lb_prefill_kernel(const Prefill p) {
         if (ok && d < k_rel_extent) {
             float rb;
             if constexpr (FusedRel) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+                // Stream BF16 pairs in the original projection order.
+                static_assert(k_rel_dim == 16);
+                const auto* pairs = reinterpret_cast<const uint32_t*>(
+                    rel_s + (warp * 16 + row) * k_rel_dim);
+                float acc = 0.0f;
+#pragma unroll 1
+                for (int i = 0; i < k_rel_dim / 2; ++i) {
+                    const uint32_t pair = pairs[i];
+                    const float* p0 = rp + (2 * i) * k_rel_extent + d;
+                    acc = fmaf(bf16_lo_to_f32(pair), round_bf16(__ldg(p0)), acc);
+                    acc = fmaf(bf16_hi_to_f32(pair), round_bf16(__ldg(p0 + k_rel_extent)), acc);
+                }
+#else
                 const uint4* r4 = reinterpret_cast<const uint4*>(rel_s + (warp * 16 + row) * k_rel_dim);
                 float acc = 0.0f;
 #pragma unroll
@@ -214,6 +228,7 @@ __global__ void __launch_bounds__(Nt, 1) lb_prefill_kernel(const Prefill p) {
                         acc = fmaf(x, round_bf16(__ldg(rp + (8 * c4 + j) * k_rel_extent + d)), acc);
                     }
                 }
+#endif
                 rb = round_bf16(acc);
             } else {
                 const std::size_t h_idx =

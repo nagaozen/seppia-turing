@@ -381,7 +381,7 @@ hc_norm_down_cluster_kernel(const __nv_bfloat16* __restrict__ hc_state, int toke
 #endif
 }
 
-template <InjectMode Mode, int CtaRows, int CtaChunk, l2::Evict Evict>
+template <InjectMode Mode, int CtaRows, int RequestedChunk, l2::Evict Evict>
 __global__ void __launch_bounds__(k_fuse_threads)
 hc_norm_down_cta_kernel(const __nv_bfloat16* __restrict__ hc_state, int tokens,
                         const float* __restrict__ hc_norm, const void* __restrict__ inject_data,
@@ -391,6 +391,13 @@ hc_norm_down_cta_kernel(const __nv_bfloat16* __restrict__ hc_state, int tokens,
                         __nv_bfloat16* __restrict__ xn_out, __nv_bfloat16* __restrict__ lo_out,
                         float* __restrict__ inject_out, uint32_t zero_opaque) {
     constexpr bool k_has_inject = (Mode != InjectMode::none);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    // Injection adds a second set of accumulators. Use the two-token reduction.
+    constexpr int CtaChunk = k_has_inject && CtaRows == 4 && RequestedChunk == 4
+                                 ? 2 : RequestedChunk;
+#else
+    constexpr int CtaChunk = RequestedChunk;
+#endif
     static_assert(k_fuse_down_rows % CtaRows == 0);
     static_assert(CtaChunk == 1 || CtaChunk == 2 || CtaChunk == 4);
 

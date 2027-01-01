@@ -246,7 +246,13 @@ __device__ __forceinline__ void stage_dense_kv_tile(
         (void)warp;
         (void)lane;
         const auto* const ptr = static_cast<const uint16_t*>(cache);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+        // Limit simultaneous synchronous BF16 copies for wide Turing heads.
+        constexpr int k_stage_unroll = HeadDim == 256 ? 1 : (k_pf_bc * k_dch) / k_pf_nt;
+#pragma unroll k_stage_unroll
+#else
 #pragma unroll
+#endif
         for (int u = 0; u < (k_pf_bc * k_dch) / k_pf_nt; ++u) {
             const int id = tid + u * k_pf_nt;
             const int row = id / k_dch;
