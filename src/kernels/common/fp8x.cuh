@@ -46,6 +46,10 @@ __device__ __forceinline__ uint32_t f16x2_e4m3_to_bf16x2(uint32_t h) {
 }
 
 __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2_sw(uint32_t u) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    // Turing lacks packed BF16 arithmetic. Use the shared integer decoder.
+    return seppia::e4m3x2_to_bf16x2_bits(u);
+#else
     // Bit-places E4M3 into BF16 (2^-120 scaled, subnormals preserved), scales by 2^120 (+ -0.0),
     // and maps 0x7F/0xFF (|r| = 0x43F0 > 0x43E0 as FP16x2) to BF16 qNaN (0x7FFF/0xFFFF).
     uint32_t r;
@@ -68,6 +72,7 @@ __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2_sw(uint32_t u) {
         : "=&r"(r)
         : "r"(u));
     return r;
+#endif
 }
 
 __device__ __forceinline__ uint32_t e4m3x2_to_bf16x2(uint32_t u) {

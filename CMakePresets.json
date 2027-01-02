@@ -19,80 +19,33 @@
     },
     {
       "name": "dev",
-      "displayName": "RTX 3090 + RTX 4090 + RTX 5090 (sm_86, sm_89, sm_120) with tests",
+      "displayName": "Turing (sm_75) with tests",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/dev",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "SEPPIA_ENABLE_CUDA": "ON",
-        "CMAKE_CUDA_ARCHITECTURES": "86;89;120",
+        "CMAKE_CUDA_ARCHITECTURES": "75-real",
         "SEPPIA_BUILD_TESTS": "ON",
         "SEPPIA_BUILD_CLI": "ON"
       }
     },
     {
-      "name": "sm80",
+      "name": "sm75",
       "inherits": "dev",
-      "displayName": "A100 (sm_80)",
-      "binaryDir": "${sourceDir}/build/sm80",
+      "displayName": "Turing CLI (sm_75)",
+      "binaryDir": "${sourceDir}/build/sm75",
       "cacheVariables": {
-        "CMAKE_CUDA_ARCHITECTURES": "80"
-      }
-    },
-    {
-      "name": "sm86",
-      "inherits": "dev",
-      "displayName": "RTX 3090 (sm_86)",
-      "binaryDir": "${sourceDir}/build/sm86",
-      "cacheVariables": {
-        "CMAKE_CUDA_ARCHITECTURES": "86"
-      }
-    },
-    {
-      "name": "sm89",
-      "inherits": "dev",
-      "displayName": "RTX 4090 (sm_89)",
-      "binaryDir": "${sourceDir}/build/sm89",
-      "cacheVariables": {
-        "CMAKE_CUDA_ARCHITECTURES": "89"
-      }
-    },
-    {
-      "name": "sm120",
-      "inherits": "dev",
-      "displayName": "RTX 5090 (sm_120 / sm_120a)",
-      "binaryDir": "${sourceDir}/build/sm120",
-      "cacheVariables": {
-        "CMAKE_CUDA_ARCHITECTURES": "120"
-      }
-    },
-    {
-      "name": "sm121",
-      "inherits": "dev",
-      "displayName": "DGX Spark GB10 (sm_121 / sm_121a)",
-      "binaryDir": "${sourceDir}/build/sm121",
-      "cacheVariables": {
-        "CMAKE_CUDA_ARCHITECTURES": "121"
-      }
-    },
-    {
-      "name": "gpu-cov",
-      "inherits": "dev",
-      "displayName": "GPU kernel launch ledger coverage build (CUPTI injection .so)",
-      "binaryDir": "${sourceDir}/build/gpu-cov",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "SEPPIA_BUILD_CUPTI_LEDGER": "ON"
+        "CMAKE_CUDA_ARCHITECTURES": "75-real"
       }
     },
     {
       "name": "release",
       "inherits": "dev",
-      "displayName": "Release build (sm_86, sm_89, sm_120, CLI only)",
+      "displayName": "Release build (sm_75, CLI only)",
       "binaryDir": "${sourceDir}/build/release",
       "cacheVariables": {
-        "SEPPIA_BUILD_TESTS": "OFF",
-        "SEPPIA_ENABLE_FAULT_INJECTION": "OFF"
+        "SEPPIA_BUILD_TESTS": "OFF"
       }
     },
     {
@@ -103,8 +56,6 @@
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -g1 -DNDEBUG",
-        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g1 -DNDEBUG",
         "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined,float-cast-overflow,float-divide-by-zero -fno-omit-frame-pointer -fno-sanitize-recover=all -D_GLIBCXX_ASSERTIONS",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined,float-cast-overflow,float-divide-by-zero",
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined,float-cast-overflow,float-divide-by-zero"
@@ -118,8 +69,6 @@
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
-        "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O2 -g1 -DNDEBUG",
-        "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O2 -g1 -DNDEBUG",
         "CMAKE_CXX_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer -D_GLIBCXX_ASSERTIONS",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread",
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=thread"
@@ -136,28 +85,10 @@
       "configurePreset": "dev"
     },
     {
-      "name": "sm80",
-      "configurePreset": "sm80"
-    },
-    {
-      "name": "sm86",
-      "configurePreset": "sm86"
-    },
-    {
-      "name": "sm89",
-      "configurePreset": "sm89"
-    },
-    {
-      "name": "sm120",
-      "configurePreset": "sm120"
-    },
-    {
-      "name": "sm121",
-      "configurePreset": "sm121"
-    },
-    {
-      "name": "gpu-cov",
-      "configurePreset": "gpu-cov"
+      "name": "sm75",
+      "configurePreset": "sm75",
+      "targets": ["seppia"],
+      "jobs": 2
     },
     {
       "name": "release",
@@ -176,9 +107,6 @@
     {
       "name": "cpu-tests",
       "configurePreset": "cpu-tests",
-      "execution": {
-        "jobs": 4
-      },
       "output": {
         "outputOnFailure": true
       },
@@ -191,30 +119,12 @@
     {
       "name": "dev",
       "configurePreset": "dev",
-      "execution": {
-        "jobs": 4
-      },
       "output": {
         "outputOnFailure": true
       },
       "filter": {
         "include": {
           "label": "cpu"
-        }
-      }
-    },
-    {
-      "name": "gpu-cov",
-      "configurePreset": "gpu-cov",
-      "execution": {
-        "jobs": 1
-      },
-      "output": {
-        "outputOnFailure": true
-      },
-      "filter": {
-        "include": {
-          "label": "l0"
         }
       }
     },

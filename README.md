@@ -1,3 +1,21 @@
+# Seppia Turing 0.9 migration
+
+This experimental branch starts from [upstream 7989fa9](https://github.com/sfumato-ai/seppia/commit/7989fa919916c7a5d5fc48eadb9dddcbd978bec3). Use [turing](https://github.com/nagaozen/seppia-turing/tree/turing) for the working Dell Qwen4 launcher. The upstream documentation below describes the original engine.
+
+CUDA builds target native SM75 only. The first milestone ports the shared MMA, synchronous shared-memory copies and conversion helpers. The full engine, native K-quant MoE projections and Dell hybrid profile still need integration and live validation.
+
+Run the standalone probe from a separate checkout in x64 Developer PowerShell with CUDA 12.8 or 12.9 and Ninja.
+
+```powershell
+cmake --preset sm75
+cmake --build build/sm75 --target sm75_probe --parallel 1
+if ($LASTEXITCODE -eq 0) { .\build\sm75\sm75_probe.exe }
+```
+
+The probe checks 384 matrix results and 512 shared-memory bytes on GPU 0. A pass covers these primitives only.
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/seppia-banner-dark.png">

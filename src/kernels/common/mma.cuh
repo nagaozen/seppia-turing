@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace seppia::kernels {
 
@@ -12,13 +13,54 @@ __device__ __forceinline__ uint32_t smem_addr(const void* ptr) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+template <int bytes>
+__device__ __forceinline__ void sm75_copy(uint32_t dst, const void* src, int valid) {
+    auto* out = reinterpret_cast<uint8_t*>(__cvta_shared_to_generic(dst));
+    const auto* in = static_cast<const uint8_t*>(src);
+    if (valid == bytes) {
+        using Word = std::conditional_t<bytes == 16, uint4,
+                     std::conditional_t<bytes == 8, uint2, uint32_t>>;
+        *reinterpret_cast<Word*>(out) = *reinterpret_cast<const Word*>(in);
+    } else {
+#pragma unroll
+        for (int i = 0; i < bytes; ++i) out[i] = i < valid ? in[i] : 0;
+    }
+}
+
+__device__ __forceinline__ void sm75_s8(int32_t& x, int32_t& y, uint32_t a, uint32_t b) {
+    asm volatile("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 "
+                 "{%0,%1}, {%2}, {%3}, {%0,%1};"
+                 : "+r"(x), "+r"(y) : "r"(a), "r"(b));
+}
+#endif
+
 // d[0..3] = 2x2 f32 output per lane (rows t/4, t/4+8; cols (t%4)*2+{0,1}).
 __device__ __forceinline__ void mma_m16n8k16_bf16(float (&d)[4], const uint32_t (&a)[4],
                                                   uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    uint32_t lane;
+    asm("mov.u32 %0, %%laneid;" : "=r"(lane));
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int src_a = static_cast<int>(lane & 28u) + k % 4;
+        const int src_b = static_cast<int>(lane & 3u) * 8 + k % 4;
+        const uint32_t b = k < 4 ? b0 : b1;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t x = __shfl_sync(0xffffffffu, a[2 * (k / 4) + i / 2], src_a);
+            const uint32_t y = __shfl_sync(0xffffffffu, b, src_b + 4 * (i % 2));
+            d[i] = __fmaf_rn(__uint_as_float(x << 16), __uint_as_float(y << 16), d[i]);
+            d[i] = __fmaf_rn(__uint_as_float(x & 0xffff0000u),
+                             __uint_as_float(y & 0xffff0000u), d[i]);
+        }
+    }
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ void mma_m16n8k16_bf16(float (&d)[4], const uint32_t (&a)[4],
@@ -29,10 +71,20 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(float (&d)[4], const uint32_t 
 // d[0..3] = 2x2 f32 output per lane (rows t/4, t/4+8; cols (t%4)*2+{0,1}).
 __device__ __forceinline__ void mma_m16n8k16_f16(float (&d)[4], const uint32_t (&a)[4],
                                                  uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                     "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                     : "r"(a[i * 2]), "r"(a[i * 2 + 1]), "r"(i == 0 ? b0 : b1));
+    }
+#else
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ void mma_m16n8k16_f16(float (&d)[4], const uint32_t (&a)[4],
@@ -49,10 +101,17 @@ __device__ __forceinline__ void mma_u4_f16(float (&d)[4], const uint4& a, uint32
 // d[0..3] = 2x2 s32 output per lane (rows t/4, t/4+8; cols (t%4)*2+{0,1}); a=4x4 s8, b=2x4 s8.
 __device__ __forceinline__ void mma_m16n8k32_s8(int32_t (&d)[4], const uint32_t (&a)[4],
                                                 uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    sm75_s8(d[0], d[1], a[0], b0);
+    sm75_s8(d[2], d[3], a[1], b0);
+    sm75_s8(d[0], d[1], a[2], b1);
+    sm75_s8(d[2], d[3], a[3], b1);
+#else
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
                  "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                  : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ void mma_m16n8k32_s8(int32_t (&d)[4], const uint32_t (&a)[4],
@@ -85,6 +144,11 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3(float (&d)[4], const uint32_t 
 
 // Lanes 0..15 supply row addresses for two 8x8 b16 matrices; every lane receives its MMA fragment pair.
 __device__ __forceinline__ void ldmatrix_x2(uint32_t (&r)[2], uint32_t addr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    uint32_t lane;
+    asm("mov.u32 %0, %%laneid;" : "=r"(lane));
+    addr = __shfl_sync(0xffffffffu, addr, lane & 15u);
+#endif
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
                  : "=r"(r[0]), "=r"(r[1])
                  : "r"(addr)
@@ -126,9 +190,13 @@ __device__ __forceinline__ uint32_t movmatrix_x1(uint32_t x) {
 }
 
 __device__ __forceinline__ void cp_async16(uint32_t smem_dst, const void* gmem_src, int src_bytes = 16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    sm75_copy<16>(smem_dst, gmem_src, src_bytes);
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
                  :: "r"(smem_dst), "l"(gmem_src), "r"(src_bytes)
                  : "memory");
+#endif
 }
 
 __device__ __forceinline__ void cp_async16(void* smem_dst, const void* gmem_src, int src_bytes = 16) {
@@ -136,40 +204,68 @@ __device__ __forceinline__ void cp_async16(void* smem_dst, const void* gmem_src,
 }
 
 __device__ __forceinline__ void cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    asm volatile("" ::: "memory");
+#else
     asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
 }
 
 __device__ __forceinline__ void cp_async_ca16(void* smem_dst, const void* gmem_src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    sm75_copy<16>(smem_addr(smem_dst), gmem_src, 16);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;"
                  :: "r"(smem_addr(smem_dst)), "l"(gmem_src)
                  : "memory");
+#endif
 }
 
 __device__ __forceinline__ void cp_async4(void* smem_dst, const void* gmem_src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    sm75_copy<4>(smem_addr(smem_dst), gmem_src, 4);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;"
                  :: "r"(smem_addr(smem_dst)), "l"(gmem_src)
                  : "memory");
+#endif
 }
 
 __device__ __forceinline__ void cp_async4_z(void* smem_dst, const void* gmem_src, bool pred) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    sm75_copy<4>(smem_addr(smem_dst), gmem_src, pred ? 4 : 0);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;"
                  :: "r"(smem_addr(smem_dst)), "l"(gmem_src), "r"(pred ? 4 : 0)
                  : "memory");
+#endif
 }
 
 __device__ __forceinline__ void cp_async8(void* smem_dst, const void* gmem_src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    sm75_copy<8>(smem_addr(smem_dst), gmem_src, 8);
+#else
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;"
                  :: "r"(smem_addr(smem_dst)), "l"(gmem_src)
                  : "memory");
+#endif
 }
 
 template <int k_groups>
 __device__ __forceinline__ void cp_async_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    asm volatile("" ::: "memory");
+#else
     asm volatile("cp.async.wait_group %0;" :: "n"(k_groups) : "memory");
+#endif
 }
 
 __device__ __forceinline__ void cp_async_wait_all() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    asm volatile("" ::: "memory");
+#else
     asm volatile("cp.async.wait_all;" ::: "memory");
+#endif
 }
 
 // XOR with (row & 7) spreads 8 consecutive rows across distinct 16-byte SMEM banks for conflict-free ldmatrix.
