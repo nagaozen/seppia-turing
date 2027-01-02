@@ -2,8 +2,10 @@
 
 #include "core/cuda_check.h"
 #include "core/math.h"
+#include "core/os.h"
 
 #include <algorithm>
+#include <new>
 #include <utility>
 
 namespace seppia::cuda {
@@ -24,9 +26,14 @@ void VmmReservoir::deposit(std::vector<VmmChunk> chunks) noexcept {
             chunk.reset();
             continue;
         }
-        cached_bytes_ += chunk.bytes;
-        pool_.push_back(std::move(chunk));
-        ++deposits_;
+        try {
+            pool_.push_back(std::move(chunk));
+            cached_bytes_ += pool_.back().bytes;
+            ++deposits_;
+        } catch (const std::bad_alloc&) {
+            // Caching is optional. Release the handle if bookkeeping cannot grow.
+            chunk.reset();
+        }
     }
     if (max_bytes_ > 0 && cached_bytes_ > max_bytes_) {
         trim_locked(max_bytes_);
@@ -176,7 +183,9 @@ std::size_t grow_vmm_plane(Heap& heap, std::size_t total_bytes, std::size_t floo
     const std::size_t floor_handle_bytes = (floor_bytes / tail_chunk) * tail_chunk;
     const std::size_t prev_mapped = heap.mapped_bytes();
     try {
-        if (floor_handle_bytes > 0) {
+        const bool batch = os::k_is_windows && prev_mapped == 0 &&
+                           can_batch_wddm_plane(floor_handle_bytes, tail_chunk, gran);
+        if (!batch && floor_handle_bytes > 0) {
             heap.grow(floor_handle_bytes, floor_handle_bytes);
         }
         if (aligned_total > heap.mapped_bytes()) {

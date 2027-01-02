@@ -250,6 +250,12 @@ void test_layer1_vram_and_host_budget() {
     SEPPIA_TEST_EQ(default_host_pin_limit_bytes(6 * k_gib, false), 2 * k_gib);
     SEPPIA_TEST_EQ(default_host_pin_limit_bytes(16 * k_gib, false), 12 * k_gib);
 
+    using cuda::can_batch_wddm_plane;
+    SEPPIA_TEST_CHECK(can_batch_wddm_plane(16*k_mib, 8*k_mib, k_mib));
+    SEPPIA_TEST_CHECK(can_batch_wddm_plane(16*k_mib, 8*k_mib, 4*k_mib));
+    SEPPIA_TEST_CHECK(!can_batch_wddm_plane(9*k_mib, 3*k_mib, k_mib));
+    SEPPIA_TEST_CHECK(!can_batch_wddm_plane(8*k_mib, k_mib, k_mib));
+    SEPPIA_TEST_CHECK(!can_batch_wddm_plane(0, k_mib, k_mib));
     using cuda::choose_vmm_grow_step_bytes;
     SEPPIA_TEST_EQ(choose_vmm_grow_step_bytes(16*k_mib, 8*k_mib, k_mib, true), 2*k_mib);
     SEPPIA_TEST_EQ(choose_vmm_grow_step_bytes(16*k_mib, 8*k_mib, k_mib, false), 8*k_mib);

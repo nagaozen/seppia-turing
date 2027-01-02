@@ -382,6 +382,8 @@ void test_leave_one_token_and_checkpointed_branch_mode() {
     SEPPIA_TEST_CHECK(ck_other.evicted.has_value());
     SEPPIA_TEST_EQ(ck_other.evicted->checkpoint_slot, ck32.checkpoint_slot);
     SEPPIA_TEST_EQ(ck_other.evicted->matched_tokens, 32);
+    // The page remains live, but another prefix now owns this checkpoint.
+    SEPPIA_TEST_EQ(pool.admit_slot(4, exact64, 1, 0), -1);
     pool.release_slot(slot3);
 
     SEPPIA_TEST_EQ(pool.match_prefix(p64).reused_tokens, 0);

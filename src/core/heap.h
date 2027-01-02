@@ -37,6 +37,15 @@ constexpr std::size_t choose_vmm_grow_step_bytes(std::size_t remain_bytes, std::
     return step;
 }
 
+// A single Windows mapping may span the floor and tail only if it emits
+// the same handles, including a boundary at the last floor byte.
+constexpr bool can_batch_wddm_plane(std::size_t floor, std::size_t tail_chunk,
+                                    std::size_t gran) noexcept {
+    const auto step = choose_vmm_grow_step_bytes(floor, floor, gran, true);
+    return step != 0 && floor % step == 0 &&
+           step == choose_vmm_grow_step_bytes(tail_chunk, tail_chunk, gran, true);
+}
+
 struct VmmChunk {
     unsigned long long handle = 0;
     std::size_t bytes = 0;

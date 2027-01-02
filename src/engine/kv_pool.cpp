@@ -410,12 +410,13 @@ int32_t KvPool::node_lca_depth_tokens_locked(int32_t a, int32_t b) const {
     return 0;
 }
 
-int KvPool::evict_one_checkpoint_leaf_locked(int need_pages) {
+int KvPool::evict_one_checkpoint_leaf_locked(int need_pages, int32_t protected_ckpt) {
     if (kv::is_sealed(cfg_.kv_format)) return 0;
     int32_t victim_node = k_invalid_node;
     bool victim_intermediate = false;
     uint64_t victim_tick = std::numeric_limits<uint64_t>::max();
     for (int32_t c = 0; c < cfg_.checkpoint_slots; ++c) {
+        if (c == protected_ckpt) continue;
         const int32_t owner_id = checkpoint_owner_node_[static_cast<std::size_t>(c)];
         if (owner_id <= 0) continue;
         const RadixNode& owner = nodes_[static_cast<std::size_t>(owner_id)];
@@ -692,7 +693,8 @@ int KvPool::evict_pages_locked(int need_pages, int32_t protected_ckpt, bool allo
         const int freed = kv::is_sealed(cfg_.kv_format)
                               ? evict_one_seal_checkpoint_locked(protected_ckpt,
                                                                  allow_active_pinned)
-                              : evict_one_checkpoint_leaf_locked(need_pages - reclaimed);
+                              : evict_one_checkpoint_leaf_locked(need_pages - reclaimed,
+                                                                 protected_ckpt);
         if (freed <= 0) break;
         reclaimed += freed;
     }
@@ -877,6 +879,14 @@ int32_t KvPool::admit_slot(uint64_t request_id, const KvMatchResult& match, int 
         if (ps.is_in_free_heap || ps.radix_node == k_invalid_node) return -1;
     }
     const int tail_copy_pages = static_cast<int>(match.checkpoint_tail_pages.size());
+    // match_prefix releases the mutex. A live page alone does not prove that
+    // the matched checkpoint still owns this prefix at admission.
+    if (match.checkpoint_slot >= 0 && !kv::is_sealed(cfg_.kv_format)) {
+        if (match.checkpoint_slot >= cfg_.checkpoint_slots || match.page_ids.empty()) return -1;
+        const int32_t owner = checkpoint_owner_node_[static_cast<std::size_t>(match.checkpoint_slot)];
+        if (owner <= 0 || pages_[static_cast<std::size_t>(match.page_ids.back())].radix_node != owner)
+            return -1;
+    }
     if (tail_copy_pages > 0) {
         if (match.checkpoint_slot < 0 || match.checkpoint_slot >= cfg_.checkpoint_slots ||
             !seal_checkpoints_[static_cast<std::size_t>(match.checkpoint_slot)].is_alive) {
@@ -892,7 +902,7 @@ int32_t KvPool::admit_slot(uint64_t request_id, const KvMatchResult& match, int 
     for (int32_t pid : match.page_ids) pin_page_locked(pid);
     if (free_page_count_ < total_extra_pages) {
         evict_pages_locked(total_extra_pages - free_page_count_,
-                           tail_copy_pages > 0 ? match.checkpoint_slot : -1,
+                           match.checkpoint_slot,
                            allow_active_pinned);
     }
     if (free_page_count_ < total_extra_pages) {

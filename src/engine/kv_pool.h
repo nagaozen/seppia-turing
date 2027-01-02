@@ -311,7 +311,7 @@ class KvPool {
     int32_t node_depth_tokens_locked(int32_t node_id) const noexcept;
     bool is_strict_ancestor_node_locked(int32_t ancestor_id, int32_t descendant_id) const noexcept;
     int32_t node_lca_depth_tokens_locked(int32_t a, int32_t b) const;
-    int evict_one_checkpoint_leaf_locked(int need_pages);
+    int evict_one_checkpoint_leaf_locked(int need_pages, int32_t protected_ckpt);
     int evict_one_seal_checkpoint_locked(int32_t protected_ckpt, bool allow_active_pinned = false);
     KvCheckpointResult attach_seal_checkpoint_locked(int32_t slot_id,
                                                      std::span<const int32_t> prefix_tokens,
